@@ -1,0 +1,40 @@
+# Python virtual environment
+.venv/
+venv/
+
+# Python generated files
+__pycache__/
+*.pyc
+*.pyo
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Downloaded AI models and caches
+models/
+cache/
+
+# Personal and sensitive data
+data/
+voice_profiles/
+recordings/
+
+# Generated documents
+exports/
+
+# Application logs
+logs/
+*.log
+
+# Testing cache
+.pytest_cache/
+
+# Build and distribution files
+build/
+dist/
+
+# IDE configuration
+.vscode/
+.idea/
