@@ -9,54 +9,60 @@ def main():
     initialize_directories()
     configure_environment()
 
-    from audio.stream import AudioStream, calculate_rms
+    from audio.stream import AudioStream
+    from speech.vad import VoiceActivityDetector
+    from speech.recognizer import SpeechRecognizer
+    from speech.listener import SpeechListener
 
-    print("FRIDAY initialized.")
+    print("Initializing FRIDAY...")
+
+    detector = VoiceActivityDetector()
+
+    print("Voice activity detector loaded.")
+
+    recognizer = SpeechRecognizer()
+
+    print("Speech recognition model loaded.")
+
+    listener = SpeechListener(detector)
+
+    engine = AudioStream(
+        sample_rate=16000,
+        channels=1,
+        block_size=512,
+        queue_size=160
+    )
+
     print("At your service, boss.")
-    print("Listening... Press Ctrl+C to stop.")
-
-    previous_sequence = 0
 
     try:
 
-        with AudioStream() as engine:
+        while True:
 
-            while True:
+            try:
 
-                chunk = engine.read()
+                with engine:
 
-                if chunk is None:
-                    continue
+                    print("\nListening...")
 
-                expected_sequence = previous_sequence + 1
+                    audio = listener.listen(engine)
 
-                if chunk.sequence != expected_sequence:
+            except RuntimeError as error:
 
-                    print("Warning: Missing audio blocks.")
+                print(f"Listening error: {error}")
+                continue
 
-                if chunk.input_overflow:
+            print("Processing speech...")
 
-                    print("Warning: Microphone input overflow.")
+            text = recognizer.transcribe(audio)
 
-                previous_sequence = chunk.sequence
+            if text:
 
-                rms = calculate_rms(chunk.samples)
-
-                print(
-                    f"Block: {chunk.sequence} | "
-                    f"RMS: {rms:.2f} | "
-                    f"Pending: {engine.pending_blocks} | "
-                    f"Dropped: {engine.dropped_blocks}"
-                )
+                print(f"You: {text}")
 
     except KeyboardInterrupt:
 
         print("\nFRIDAY stopped.")
-
-    except Exception as error:
-
-        print(f"FRIDAY audio error: {error}")
-        raise
 
 
 if __name__ == "__main__":
