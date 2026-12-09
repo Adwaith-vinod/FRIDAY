@@ -13,6 +13,8 @@ def main():
     from speech.vad import VoiceActivityDetector
     from speech.recognizer import SpeechRecognizer
     from speech.listener import SpeechListener
+    from speech.synthesizer import SpeechSynthesizer
+    from core.personality import Personality
 
     print("Initializing FRIDAY...")
 
@@ -24,7 +26,13 @@ def main():
 
     print("Speech recognition model loaded.")
 
+    speaker = SpeechSynthesizer()
+
+    print("Speech synthesis model loaded.")
+
     listener = SpeechListener(detector)
+
+    personality = Personality()
 
     engine = AudioStream(
         sample_rate=16000,
@@ -33,9 +41,13 @@ def main():
         queue_size=160
     )
 
-    print("At your service, boss.")
-
     try:
+
+        greeting = personality.greeting()
+
+        print(f"FRIDAY: {greeting}")
+
+        speaker.speak(greeting)
 
         while True:
 
@@ -56,9 +68,16 @@ def main():
 
             text = recognizer.transcribe(audio)
 
-            if text:
+            if not text:
+                continue
 
-                print(f"You: {text}")
+            print(f"You: {text}")
+
+            response = personality.respond(text)
+
+            print(f"FRIDAY: {response}")
+
+            speaker.speak(response)
 
     except KeyboardInterrupt:
 
