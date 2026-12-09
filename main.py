@@ -1,6 +1,7 @@
 from config.settings import (
     initialize_directories,
-    configure_environment
+    configure_environment,
+    MODELS_DIR
 )
 
 
@@ -10,11 +11,13 @@ def main():
     configure_environment()
 
     from audio.stream import AudioStream
+
     from speech.vad import VoiceActivityDetector
     from speech.recognizer import SpeechRecognizer
     from speech.listener import SpeechListener
     from speech.synthesizer import SpeechSynthesizer
     from speech.wake_word import WakeWordDetector
+    from speech.acoustic_wake_word import AcousticWakeWordDetector
 
     from core.personality import Personality
     from core.session import ConversationSession
@@ -22,15 +25,32 @@ def main():
     print("Initializing FRIDAY...")
 
     detector = VoiceActivityDetector()
+
     recognizer = SpeechRecognizer()
+
     speaker = SpeechSynthesizer()
+
     listener = SpeechListener(detector)
 
     personality = Personality()
-    wake_detector = WakeWordDetector()
+
     session = ConversationSession()
 
-    engine = AudioStream(
+    text_wake_detector = WakeWordDetector()
+
+    acoustic_detector = AcousticWakeWordDetector(
+        model_path=MODELS_DIR / "wakeword" / "friday.onnx",
+        threshold=0.35
+    )
+
+    wake_engine = AudioStream(
+        sample_rate=16000,
+        channels=1,
+        block_size=1280,
+        queue_size=64
+    )
+
+    speech_engine = AudioStream(
         sample_rate=16000,
         channels=1,
         block_size=512,
@@ -40,6 +60,7 @@ def main():
     def speak(text):
 
         print(f"FRIDAY: {text}")
+
         speaker.speak(text)
 
     print("FRIDAY initialized successfully.")
@@ -48,54 +69,48 @@ def main():
 
         while True:
 
-            print(f"\n[{session.state.value.upper()}]")
+            if not session.is_active:
+
+                print("\n[STANDBY] Waiting for wake word...")
+
+                with wake_engine:
+
+                    score = acoustic_detector.wait_for_wake_word(
+                        wake_engine
+                    )
+
+                print(f"Wake word detected. Score: {score:.4f}")
+
+                session.activate()
+
+                speak(personality.greeting())
+
+                continue
+
+            print("\n[ACTIVE] Listening...")
 
             try:
 
-                with engine:
+                with speech_engine:
 
-                    audio = listener.listen(engine)
+                    audio = listener.listen(speech_engine)
 
             except RuntimeError as error:
 
                 print(f"Listening error: {error}")
+
                 continue
+
+            print("Processing speech...")
 
             text = recognizer.transcribe(audio)
 
             if not text:
-
                 continue
 
-            if not session.is_active:
-
-                if not wake_detector.detect(text):
-
-                    continue
-
-                session.activate()
-
-                command = wake_detector.extract_command(text)
-
-                speak(personality.greeting())
-
-                if not command:
-
-                    continue
-
-                if command.lower() in {
-                    "you there",
-                    "are you there"
-                }:
-
-                    continue
-
-            else:
-
-                command = wake_detector.extract_command(text)
+            command = text_wake_detector.extract_command(text)
 
             if not command:
-
                 continue
 
             print(f"You: {command}")
