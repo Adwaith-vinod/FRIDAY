@@ -9,8 +9,8 @@ class SpeechSynthesizer:
 
     def __init__(
         self,
-        voice="af_heart",
-        speed=1.0,
+        voice="af_sarah",
+        speed=0.95,
         language="a"
     ):
 
