@@ -14,25 +14,21 @@ def main():
     from speech.recognizer import SpeechRecognizer
     from speech.listener import SpeechListener
     from speech.synthesizer import SpeechSynthesizer
+    from speech.wake_word import WakeWordDetector
+
     from core.personality import Personality
+    from core.session import ConversationSession
 
     print("Initializing FRIDAY...")
 
     detector = VoiceActivityDetector()
-
-    print("Voice activity detector loaded.")
-
     recognizer = SpeechRecognizer()
-
-    print("Speech recognition model loaded.")
-
     speaker = SpeechSynthesizer()
-
-    print("Speech synthesis model loaded.")
-
     listener = SpeechListener(detector)
 
     personality = Personality()
+    wake_detector = WakeWordDetector()
+    session = ConversationSession()
 
     engine = AudioStream(
         sample_rate=16000,
@@ -41,21 +37,22 @@ def main():
         queue_size=160
     )
 
+    def speak(text):
+
+        print(f"FRIDAY: {text}")
+        speaker.speak(text)
+
+    print("FRIDAY initialized successfully.")
+
     try:
 
-        greeting = personality.greeting()
-
-        print(f"FRIDAY: {greeting}")
-
-        speaker.speak(greeting)
-
         while True:
+
+            print(f"\n[{session.state.value.upper()}]")
 
             try:
 
                 with engine:
-
-                    print("\nListening...")
 
                     audio = listener.listen(engine)
 
@@ -64,20 +61,56 @@ def main():
                 print(f"Listening error: {error}")
                 continue
 
-            print("Processing speech...")
-
             text = recognizer.transcribe(audio)
 
             if not text:
+
                 continue
 
-            print(f"You: {text}")
+            if not session.is_active:
 
-            response = personality.respond(text)
+                if not wake_detector.detect(text):
 
-            print(f"FRIDAY: {response}")
+                    continue
 
-            speaker.speak(response)
+                session.activate()
+
+                command = wake_detector.extract_command(text)
+
+                speak(personality.greeting())
+
+                if not command:
+
+                    continue
+
+                if command.lower() in {
+                    "you there",
+                    "are you there"
+                }:
+
+                    continue
+
+            else:
+
+                command = wake_detector.extract_command(text)
+
+            if not command:
+
+                continue
+
+            print(f"You: {command}")
+
+            if session.should_deactivate(command):
+
+                session.deactivate()
+
+                speak("Standing by, boss.")
+
+                continue
+
+            response = personality.respond(command)
+
+            speak(response)
 
     except KeyboardInterrupt:
 
