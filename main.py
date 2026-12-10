@@ -10,15 +10,21 @@ def main():
     initialize_directories()
     configure_environment()
 
-    from audio.stream import AudioStream
+    import torch
 
+    torch.set_num_threads(6)
+    torch.set_num_interop_threads(1)
+
+    from audio.stream import AudioStream
+    from intelligence.llm import LocalLLM
     from speech.vad import VoiceActivityDetector
     from speech.recognizer import SpeechRecognizer
     from speech.listener import SpeechListener
     from speech.synthesizer import SpeechSynthesizer
+    from speech.response_pipeline import StreamingResponsePipeline
     from speech.wake_word import WakeWordDetector
     from speech.acoustic_wake_word import AcousticWakeWordDetector
-
+    from time import perf_counter
     from core.personality import Personality
     from core.session import ConversationSession
 
@@ -34,6 +40,13 @@ def main():
 
     personality = Personality()
 
+    brain = LocalLLM()
+
+    response_pipeline = StreamingResponsePipeline(
+        llm=brain,
+        synthesizer=speaker
+    )
+
     session = ConversationSession()
 
     text_wake_detector = WakeWordDetector()
@@ -42,6 +55,9 @@ def main():
         model_path=MODELS_DIR / "wakeword" / "friday.onnx",
         threshold=0.35
     )
+
+    # silero_vad resets torch intra-op threads to 1 during import/init; restore 6 P-core threads for Kokoro.
+    torch.set_num_threads(6)
 
     wake_engine = AudioStream(
         sample_rate=16000,
@@ -56,6 +72,15 @@ def main():
         block_size=512,
         queue_size=160
     )
+
+    tts_warmup_s = speaker.warmup()
+    print(f"[PERFORMANCE] TTS warmup: {tts_warmup_s:.2f}s")
+
+    try:
+        llm_warmup_s = brain.warmup()
+        print(f"[PERFORMANCE] LLM warmup: {llm_warmup_s:.2f}s")
+    except Exception as error:
+        print(f"LLM warmup skipped: {error}")
 
     def speak(text):
 
@@ -103,7 +128,16 @@ def main():
 
             print("Processing speech...")
 
+            start_time = perf_counter()
+
             text = recognizer.transcribe(audio)
+
+            whisper_elapsed = perf_counter() - start_time
+
+            print(
+                f"[PERFORMANCE] VAD endpoint: {listener.last_endpoint_delay_s:.2f}s | "
+                f"Whisper: {whisper_elapsed:.2f}s"
+            )
 
             if not text:
                 continue
@@ -122,10 +156,60 @@ def main():
                 speak("Standing by, boss.")
 
                 continue
+            print("FRIDAY is thinking...")
 
-            response = personality.respond(command)
+            printed_header = False
 
-            speak(response)
+            def handle_text_delta(delta: str):
+                nonlocal printed_header
+                if not printed_header:
+                    print("FRIDAY: ", end="", flush=True)
+                    printed_header = True
+                print(delta, end="", flush=True)
+
+            try:
+
+                response, metrics = response_pipeline.run(
+                    command,
+                    on_text_delta=handle_text_delta
+                )
+
+                if printed_header:
+                    print()
+
+                if response:
+                    ttft = f"{metrics.llm_ttft_s:.2f}s" if metrics.llm_ttft_s is not None else "n/a"
+                    chunk1 = f"{metrics.llm_first_chunk_s:.2f}s" if metrics.llm_first_chunk_s is not None else "n/a"
+                    tts1 = f"{metrics.tts_first_audio_s:.2f}s" if metrics.tts_first_audio_s is not None else "n/a"
+                    play1 = (
+                        f"{metrics.first_playback_submit_s:.2f}s"
+                        if metrics.first_playback_submit_s is not None
+                        else "n/a"
+                    )
+                    print(
+                        f"[PERFORMANCE] LLM TTFT={ttft}, 1st_chunk={chunk1}, "
+                        f"total={metrics.llm_total_s:.2f}s | "
+                        f"TTS 1st_audio={tts1}, RTF={metrics.tts_rtf:.2f} | "
+                        f"1st_playback={play1}, done={metrics.total_to_playback_done_s:.2f}s | "
+                        f"starvations={metrics.starvation_events}, underflows={metrics.device_underflows}"
+                    )
+
+            except Exception as error:
+
+                if printed_header:
+                    print()
+
+                print(f"LLM error: {error}")
+
+                if not printed_header:
+                    fallback = (
+                        "I'm having trouble accessing my intelligence "
+                        "system, boss."
+                    )
+                    try:
+                        speak(fallback)
+                    except Exception as speak_error:
+                        print(f"Speech fallback error: {speak_error}")
 
     except KeyboardInterrupt:
 

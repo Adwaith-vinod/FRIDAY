@@ -1,5 +1,6 @@
 from collections import deque
 import math
+from time import perf_counter
 
 import numpy as np
 
@@ -40,6 +41,7 @@ class SpeechListener:
         self.max_frames = math.ceil(
             max_speech_seconds * 1000 / self.frame_ms
         )
+        self.last_endpoint_delay_s = 0.0
 
     def listen(self, engine: AudioStream) -> np.ndarray:
 
@@ -59,6 +61,7 @@ class SpeechListener:
         speaking = False
         silent_frames = 0
         voiced_frames = 0
+        silence_start_time = None
 
         previous_sequence = None
 
@@ -86,6 +89,7 @@ class SpeechListener:
                 speaking = False
                 silent_frames = 0
                 voiced_frames = 0
+                silence_start_time = None
 
                 continue
 
@@ -110,6 +114,7 @@ class SpeechListener:
 
                     voiced_frames = 1
                     silent_frames = 0
+                    silence_start_time = None
 
                 continue
 
@@ -119,9 +124,12 @@ class SpeechListener:
 
                 voiced_frames += 1
                 silent_frames = 0
+                silence_start_time = None
 
             else:
 
+                if silence_start_time is None:
+                    silence_start_time = perf_counter()
                 silent_frames += 1
 
             if len(speech_frames) >= self.max_frames:
@@ -134,6 +142,11 @@ class SpeechListener:
 
                 if voiced_frames >= self.min_speech_frames:
 
+                    self.last_endpoint_delay_s = (
+                        perf_counter() - silence_start_time
+                        if silence_start_time is not None
+                        else (silent_frames * self.frame_ms / 1000.0)
+                    )
                     return np.concatenate(speech_frames)
 
                 self.detector.reset()
@@ -144,3 +157,4 @@ class SpeechListener:
                 speaking = False
                 silent_frames = 0
                 voiced_frames = 0
+                silence_start_time = None
