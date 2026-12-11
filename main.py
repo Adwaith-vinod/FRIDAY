@@ -4,7 +4,13 @@ from config.settings import (
     MODELS_DIR,
 )
 
+from desktop.discovery import ApplicationDiscovery
+from desktop.app_matcher import ApplicationMatcher
+from desktop.app_manager import ApplicationManager
 
+from tools.application_tools import (
+    register_application_tools,
+)
 initialize_directories()
 configure_environment()
 
@@ -90,10 +96,39 @@ def main():
 
     # Tool registry
 
+    # Initialize tool registry
+
     registry = ToolRegistry()
+
+    # Register existing system tools
 
     register_system_tools(registry)
 
+    # Initialize application discovery
+
+    app_discovery = ApplicationDiscovery(
+        cache_seconds=300,
+    )
+
+    # Initialize application matching
+
+    app_matcher = ApplicationMatcher(
+        minimum_similarity=0.70,
+    )
+
+    # Initialize application management
+
+    app_manager = ApplicationManager(
+        discovery=app_discovery,
+        matcher=app_matcher,
+    )
+
+    # Register application control tools
+
+    register_application_tools(
+        registry=registry,
+        manager=app_manager,
+    )
     # Permission management
 
     permissions = PermissionManager()

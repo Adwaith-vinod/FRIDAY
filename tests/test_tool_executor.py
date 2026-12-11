@@ -167,11 +167,13 @@ class TestToolExecutor(unittest.TestCase):
 
         self.registry.register(
             Tool(
-                name="open_application",
-                description="Open an application",
+                name="unapproved_safe_action",
+                description="An unapproved safe action.",
                 parameters={
                     "type": "object",
                     "properties": {},
+                    "required": [],
+                    "additionalProperties": False,
                 },
                 handler=handler,
                 permission=PermissionLevel.SAFE_ACTION,
@@ -179,12 +181,66 @@ class TestToolExecutor(unittest.TestCase):
         )
 
         result = self.executor.execute(
-            "open_application"
+            "unapproved_safe_action"
         )
 
         self.assertFalse(result.success)
 
+        self.assertEqual(
+            result.error,
+            "Safe action is not enabled.",
+        )
+
         handler.assert_not_called()
+
+    def test_open_application_allowed(self):
+
+        handler = Mock(
+            return_value={
+                "status": "launch_requested",
+                "name": "Google Chrome",
+            }
+        )
+
+        self.registry.register(
+            Tool(
+                name="open_application",
+                description="Open an application.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "app_name": {
+                            "type": "string",
+                        }
+                    },
+                    "required": ["app_name"],
+                    "additionalProperties": False,
+                },
+                handler=handler,
+                permission=PermissionLevel.SAFE_ACTION,
+            )
+        )
+
+        result = self.executor.execute(
+            "open_application",
+            {"app_name": "Chrome"},
+        )
+
+        self.assertTrue(result.success)
+
+        self.assertEqual(
+            result.data["status"],
+            "launch_requested",
+        )
+
+        self.assertEqual(
+            result.data["name"],
+            "Google Chrome",
+        )
+
+        handler.assert_called_once_with(
+            app_name="Chrome"
+        )
 
     def test_handler_exception(self):
 
