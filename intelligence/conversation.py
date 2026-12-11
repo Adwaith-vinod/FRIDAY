@@ -1,0 +1,128 @@
+class ConversationMemory:
+    """
+    Manage temporary conversation history for the
+    current active FRIDAY session.
+    """
+
+    def __init__(
+        self,
+        max_turns: int = 6,
+        max_history_chars: int = 2400,
+    ):
+
+        if max_turns <= 0:
+            raise ValueError(
+                "max_turns must be positive."
+            )
+
+        if max_history_chars <= 0:
+            raise ValueError(
+                "max_history_chars must be positive."
+            )
+
+        self.max_turns = max_turns
+        self.max_history_chars = max_history_chars
+
+        self._turns: list[tuple[str, str]] = []
+
+    def add_turn(
+        self,
+        user_text: str,
+        assistant_text: str,
+    ):
+        """Store one completed question-answer pair."""
+
+        user_text = user_text.strip()
+        assistant_text = assistant_text.strip()
+
+        if not user_text or not assistant_text:
+            return
+
+        self._turns.append(
+            (user_text, assistant_text)
+        )
+
+        self._trim_history()
+
+    def _trim_history(self):
+        """Remove oldest turns when limits are exceeded."""
+
+        while len(self._turns) > self.max_turns:
+            self._turns.pop(0)
+
+        while (
+            self._turns
+            and self._history_size() > self.max_history_chars
+        ):
+            self._turns.pop(0)
+
+    def _history_size(self) -> int:
+        """Calculate the total stored character count."""
+
+        return sum(
+            len(user_text) + len(assistant_text)
+            for user_text, assistant_text in self._turns
+        )
+
+    def get_messages(
+        self,
+        max_chars: int | None = None,
+    ) -> list[dict[str, str]]:
+        """Return recent conversation history in LLM format."""
+
+        turns = self._turns
+
+        if max_chars is not None:
+
+            remaining = max(0, max_chars)
+            selected_turns = []
+
+            for user_text, assistant_text in reversed(turns):
+
+                turn_size = (
+                    len(user_text) + len(assistant_text)
+                )
+
+                if turn_size > remaining:
+                    break
+
+                selected_turns.append(
+                    (user_text, assistant_text)
+                )
+
+                remaining -= turn_size
+
+            turns = list(reversed(selected_turns))
+
+        messages = []
+
+        for user_text, assistant_text in turns:
+
+            messages.append({
+                "role": "user",
+                "content": user_text,
+            })
+
+            messages.append({
+                "role": "assistant",
+                "content": assistant_text,
+            })
+
+        return messages
+
+    def clear(self):
+        """Clear the current conversation history."""
+
+        self._turns.clear()
+
+    @property
+    def turn_count(self) -> int:
+        """Return the number of stored conversation turns."""
+
+        return len(self._turns)
+
+    @property
+    def history_chars(self) -> int:
+        """Return the current conversation size."""
+
+        return self._history_size()
