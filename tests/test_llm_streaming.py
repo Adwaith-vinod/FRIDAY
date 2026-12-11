@@ -34,6 +34,7 @@ class _ClosingStream:
 class TestLocalLLMStreaming(unittest.TestCase):
     def _make_llm(self):
         llm = LocalLLM.__new__(LocalLLM)
+        llm.memory = None
         llm.model = "qwen3:4b-instruct"
         llm.keep_alive = "10m"
         llm.client = MagicMock()

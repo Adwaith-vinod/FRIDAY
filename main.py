@@ -5,93 +5,150 @@ from config.settings import (
 )
 
 
+initialize_directories()
+configure_environment()
+
+
+import torch
+
+torch.set_num_threads(6)
+torch.set_num_interop_threads(1)
+
+
+from time import perf_counter
+
+from audio.stream import AudioStream
+
+from core.personality import Personality
+from core.session import ConversationSession
+
+from intelligence.llm import LocalLLM
+from intelligence.conversation import ConversationMemory
+from intelligence.agent import FridayAgent
+
+from speech.vad import VoiceActivityDetector
+from speech.recognizer import SpeechRecognizer
+from speech.listener import SpeechListener
+from speech.synthesizer import SpeechSynthesizer
+
+from speech.response_pipeline import (
+    StreamingResponsePipeline,
+)
+
+from speech.wake_word import WakeWordDetector
+
+from speech.acoustic_wake_word import (
+    AcousticWakeWordDetector,
+)
+
+from tools.registry import ToolRegistry
+from tools.system_tools import register_system_tools
+from tools.permissions import PermissionManager
+from tools.executor import ToolExecutor
+
+
 def main():
 
-    initialize_directories()
+    print("=" * 50)
+    print("FRIDAY - Personal AI Desktop Assistant")
+    print("=" * 50)
 
-    configure_environment()
+    print("[SYSTEM] Initializing components...")
 
-    import torch
-
-    torch.set_num_threads(6)
-
-    torch.set_num_interop_threads(1)
-
-    from audio.stream import AudioStream
-
-    from intelligence.llm import LocalLLM
-
-    from intelligence.conversation import (
-        ConversationMemory
-    )
-
-    from speech.vad import VoiceActivityDetector
-
-    from speech.recognizer import SpeechRecognizer
-
-    from speech.listener import SpeechListener
-
-    from speech.synthesizer import SpeechSynthesizer
-
-    from speech.response_pipeline import (
-        StreamingResponsePipeline
-    )
-
-    from speech.wake_word import WakeWordDetector
-
-    from speech.acoustic_wake_word import (
-        AcousticWakeWordDetector
-    )
-
-    from time import perf_counter
-
-    from core.personality import Personality
-
-    from core.session import ConversationSession
-
-    print("Initializing FRIDAY...")
+    # Speech recognition components
 
     detector = VoiceActivityDetector()
 
     recognizer = SpeechRecognizer()
 
+    listener = SpeechListener(
+        detector=detector
+    )
+
+    # Speech synthesis
+
     speaker = SpeechSynthesizer()
 
-    listener = SpeechListener(detector)
+    # Personality and conversation session
 
     personality = Personality()
 
-    # Initialize temporary conversation memory.
+    session = ConversationSession()
+
+    # Short-term conversation memory
+
     memory = ConversationMemory(
         max_turns=6,
         max_history_chars=2400,
     )
 
-    # Give the LLM access to conversation memory.
+    # Local language model
+
     brain = LocalLLM(
         memory=memory
     )
 
-    response_pipeline = StreamingResponsePipeline(
+    # Tool registry
+
+    registry = ToolRegistry()
+
+    register_system_tools(registry)
+
+    # Permission management
+
+    permissions = PermissionManager()
+
+    # Tool execution engine
+
+    executor = ToolExecutor(
+        registry=registry,
+        permissions=permissions,
+    )
+
+    # Agentic intelligence
+
+    agent = FridayAgent(
         llm=brain,
+        registry=registry,
+        executor=executor,
+        max_iterations=3,
+        max_tool_calls=6,
+    )
+
+    print(
+        f"[AGENT] {registry.tool_count} "
+        f"tools registered."
+    )
+
+    # Connect the agent to the response pipeline
+
+    response_pipeline = StreamingResponsePipeline(
+        llm=agent,
         synthesizer=speaker,
     )
 
-    session = ConversationSession()
+    # Text-based wake word handling
 
-    text_wake_detector = WakeWordDetector()
-
-    acoustic_detector = AcousticWakeWordDetector(
-        model_path=(
-            MODELS_DIR
-            / "wakeword"
-            / "friday.onnx"
-        ),
-        threshold=0.35,
+    text_wake_detector = WakeWordDetector(
+        wake_word="friday"
     )
 
-    # Restore PyTorch threads after VAD initialization.
+    # Acoustic wake word detection
+
+    acoustic_wake_detector = (
+        AcousticWakeWordDetector(
+            model_path=(
+                MODELS_DIR
+                / "wakeword"
+                / "friday.onnx"
+            ),
+            threshold=0.35,
+        )
+    )
+
     torch.set_num_threads(6)
+
+    # Audio stream for wake word detection
 
     wake_engine = AudioStream(
         sample_rate=16000,
@@ -100,6 +157,8 @@ def main():
         queue_size=64,
     )
 
+    # Audio stream for speech recognition
+
     speech_engine = AudioStream(
         sample_rate=16000,
         channels=1,
@@ -107,73 +166,86 @@ def main():
         queue_size=160,
     )
 
-    # Warm up Kokoro.
-    tts_warmup_s = speaker.warmup()
+    # Warm up the speech synthesis model
+
+    print("[SYSTEM] Warming up speech engine...")
+
+    start_time = perf_counter()
+
+    speaker.warmup()
 
     print(
-        f"[PERFORMANCE] TTS warmup: "
-        f"{tts_warmup_s:.2f}s"
+        f"[PERFORMANCE] Speech warm-up: "
+        f"{perf_counter() - start_time:.2f}s"
     )
 
-    # Warm up Qwen.
+    # Warm up the local language model
+
+    print("[SYSTEM] Warming up intelligence engine...")
+
     try:
 
-        llm_warmup_s = brain.warmup()
+        warmup_time = brain.warmup()
 
         print(
-            f"[PERFORMANCE] LLM warmup: "
-            f"{llm_warmup_s:.2f}s"
+            f"[PERFORMANCE] LLM warm-up: "
+            f"{warmup_time:.2f}s"
         )
 
     except Exception as error:
 
         print(
-            f"LLM warmup skipped: {error}"
+            f"[WARNING] LLM warm-up failed: {error}"
         )
 
-    def speak(text):
+    def speak(text: str):
 
         print(f"FRIDAY: {text}")
 
         speaker.speak(text)
 
-    print("FRIDAY initialized successfully.")
+    print("[SYSTEM] FRIDAY is ready.")
+    print("[STANDBY] Waiting for wake word...")
 
     try:
 
         while True:
 
-            # Standby mode.
-            if not session.is_active:
+            # -----------------------------------------
+            # STANDBY MODE
+            # -----------------------------------------
 
-                print(
-                    "\n[STANDBY] Waiting for wake word..."
-                )
+            if not session.is_active:
 
                 with wake_engine:
 
                     score = (
-                        acoustic_detector.wait_for_wake_word(
-                            wake_engine
-                        )
+                        acoustic_wake_detector
+                        .wait_for_wake_word(wake_engine)
                     )
 
                 print(
-                    f"Wake word detected. "
-                    f"Score: {score:.4f}"
+                    f"[WAKE WORD] Detected | "
+                    f"Score: {score:.3f}"
                 )
 
-                # Start a fresh conversation.
+                # Start a fresh conversation session
+
                 memory.clear()
 
                 session.activate()
 
-                speak(personality.greeting())
+                speak(
+                    personality.greeting()
+                )
 
                 continue
 
-            # Active conversation mode.
-            print("\n[ACTIVE] Listening...")
+            # -----------------------------------------
+            # ACTIVE LISTENING MODE
+            # -----------------------------------------
+
+            print("[LISTENING]")
 
             try:
 
@@ -186,57 +258,89 @@ def main():
             except RuntimeError as error:
 
                 print(
-                    f"Listening error: {error}"
+                    f"[LISTENER] {error}"
                 )
 
                 continue
 
-            print("Processing speech...")
+            # -----------------------------------------
+            # SPEECH RECOGNITION
+            # -----------------------------------------
 
-            start_time = perf_counter()
+            transcription_start = perf_counter()
 
             text = recognizer.transcribe(audio)
 
-            whisper_elapsed = (
-                perf_counter() - start_time
+            transcription_time = (
+                perf_counter()
+                - transcription_start
             )
 
             print(
-                f"[PERFORMANCE] VAD endpoint: "
-                f"{listener.last_endpoint_delay_s:.2f}s | "
-                f"Whisper: {whisper_elapsed:.2f}s"
+                f"[PERFORMANCE] Whisper: "
+                f"{transcription_time:.2f}s"
             )
 
-            if not text:
+            endpoint_delay = getattr(
+                listener,
+                "last_endpoint_delay_s",
+                None,
+            )
+
+            if endpoint_delay is not None:
+
+                print(
+                    f"[PERFORMANCE] VAD endpoint: "
+                    f"{endpoint_delay:.2f}s"
+                )
+
+            if not text.strip():
 
                 continue
+
+            # Remove an optional wake word from
+            # commands spoken during an active session.
 
             command = (
-                text_wake_detector.extract_command(text)
+                text_wake_detector.extract_command(
+                    text
+                )
             )
 
-            if not command:
+            if not command.strip():
 
                 continue
 
-            print(f"You: {command}")
+            print(f"YOU: {command}")
 
-            # End the current conversation.
+            # -----------------------------------------
+            # SESSION DEACTIVATION
+            # -----------------------------------------
+
             if session.should_deactivate(command):
 
                 session.deactivate()
 
                 memory.clear()
 
-                print(
-                    "[MEMORY] Conversation cleared."
+                print("[MEMORY] Conversation cleared.")
+
+                speak(
+                    "Entering standby. "
+                    "I'll be here when you need me."
                 )
 
-                speak("Standing by, boss.")
+                print(
+                    "[STANDBY] Waiting for wake word..."
+                )
 
                 continue
 
-            print("FRIDAY is thinking...")
+            # -----------------------------------------
+            # AGENTIC REASONING
+            # -----------------------------------------
+
+            print("[THINKING]")
 
             printed_header = False
 
@@ -262,68 +366,81 @@ def main():
 
             try:
 
-                # Run the existing concurrent pipeline.
-                response, metrics = response_pipeline.run(
-                    command,
-                    on_text_delta=handle_text_delta,
+                response, metrics = (
+                    response_pipeline.run(
+                        command,
+                        on_text_delta=handle_text_delta,
+                    )
                 )
 
                 if printed_header:
 
                     print()
 
-                if response:
+                if not response:
 
-                    # Store the completed conversation turn.
-                    memory.add_turn(
-                        user_text=command,
-                        assistant_text=response,
-                    )
+                    continue
 
-                    print(
-                        f"[MEMORY] Stored turns: "
-                        f"{memory.turn_count} | "
-                        f"History: "
-                        f"{memory.history_chars} characters"
-                    )
+                # Store the completed interaction once.
 
-                    ttft = (
-                        f"{metrics.llm_ttft_s:.2f}s"
-                        if metrics.llm_ttft_s is not None
-                        else "n/a"
-                    )
+                memory.add_turn(
+                    user_text=command,
+                    assistant_text=response,
+                )
 
-                    chunk1 = (
-                        f"{metrics.llm_first_chunk_s:.2f}s"
-                        if metrics.llm_first_chunk_s is not None
-                        else "n/a"
-                    )
+                print(
+                    f"[MEMORY] Stored turns: "
+                    f"{memory.turn_count} | "
+                    f"History: "
+                    f"{memory.history_chars} characters"
+                )
 
-                    tts1 = (
-                        f"{metrics.tts_first_audio_s:.2f}s"
-                        if metrics.tts_first_audio_s is not None
-                        else "n/a"
-                    )
+                # -------------------------------------
+                # PERFORMANCE MONITORING
+                # -------------------------------------
 
-                    play1 = (
-                        f"{metrics.first_playback_submit_s:.2f}s"
-                        if metrics.first_playback_submit_s
-                        is not None
-                        else "n/a"
-                    )
+                ttft = (
+                    f"{metrics.llm_ttft_s:.2f}s"
+                    if metrics.llm_ttft_s is not None
+                    else "n/a"
+                )
 
-                    print(
-                        f"[PERFORMANCE] "
-                        f"LLM TTFT={ttft}, "
-                        f"1st_chunk={chunk1}, "
-                        f"total={metrics.llm_total_s:.2f}s | "
-                        f"TTS 1st_audio={tts1}, "
-                        f"RTF={metrics.tts_rtf:.2f} | "
-                        f"1st_playback={play1}, "
-                        f"done={metrics.total_to_playback_done_s:.2f}s | "
-                        f"starvations={metrics.starvation_events}, "
-                        f"underflows={metrics.device_underflows}"
-                    )
+                chunk1 = (
+                    f"{metrics.llm_first_chunk_s:.2f}s"
+                    if metrics.llm_first_chunk_s
+                    is not None
+                    else "n/a"
+                )
+
+                tts1 = (
+                    f"{metrics.tts_first_audio_s:.2f}s"
+                    if metrics.tts_first_audio_s
+                    is not None
+                    else "n/a"
+                )
+
+                play1 = (
+                    f"{metrics.first_playback_submit_s:.2f}s"
+                    if metrics.first_playback_submit_s
+                    is not None
+                    else "n/a"
+                )
+
+                print(
+                    f"[PERFORMANCE] "
+                    f"Agent first text={ttft}, "
+                    f"1st_chunk={chunk1}, "
+                    f"total={metrics.llm_total_s:.2f}s | "
+                    f"TTS 1st_audio={tts1}, "
+                    f"RTF={metrics.tts_rtf:.2f} | "
+                    f"1st_playback={play1}, "
+                    f"done="
+                    f"{metrics.total_to_playback_done_s:.2f}s | "
+                    f"starvations="
+                    f"{metrics.starvation_events}, "
+                    f"underflows="
+                    f"{metrics.device_underflows}"
+                )
 
             except Exception as error:
 
@@ -331,13 +448,16 @@ def main():
 
                     print()
 
-                print(f"LLM error: {error}")
+                print(
+                    f"[ERROR] Agent response failed: "
+                    f"{error}"
+                )
 
                 if not printed_header:
 
                     fallback = (
-                        "I'm having trouble accessing my "
-                        "intelligence system, boss."
+                        "I'm having trouble accessing "
+                        "my intelligence system."
                     )
 
                     try:
@@ -347,18 +467,23 @@ def main():
                     except Exception as speak_error:
 
                         print(
-                            f"Speech fallback error: "
+                            f"[ERROR] Speech fallback: "
                             f"{speak_error}"
                         )
 
     except KeyboardInterrupt:
 
-        print("\nFRIDAY stopped.")
+        print("\n[SYSTEM] FRIDAY stopped.")
 
     finally:
 
-        # Clear temporary memory on shutdown.
         memory.clear()
+
+        wake_engine.stop()
+
+        speech_engine.stop()
+
+        print("[SYSTEM] Session resources released.")
 
 
 if __name__ == "__main__":
