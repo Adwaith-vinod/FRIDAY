@@ -4,13 +4,20 @@ from dataclasses import dataclass, field, asdict
 from time import perf_counter
 from typing import Iterator, Optional
 
+from intelligence.command_router import CommandRouter
+from intelligence.response_formatter import ResponseFormatter
+
 from intelligence.llm import (
     LocalLLM,
     LLMStreamMetrics,
     _ThinkingFilter,
 )
 
-from tools.registry import ToolRegistry
+from tools.registry import (
+    ToolRegistry,
+    PermissionLevel,
+)
+
 from tools.executor import ToolExecutor, ToolResult
 
 
@@ -18,7 +25,7 @@ AGENT_INSTRUCTIONS = """
 You are FRIDAY, an intelligent desktop assistant.
 
 TOOL USAGE:
-- Use registered tools for current system information and supported actions.
+- Use registered tools for current system information.
 - Never invent measurements, application availability or execution results.
 - Use fresh tool results instead of conversation history for current conditions.
 - Request multiple tools only when necessary.
@@ -29,18 +36,22 @@ SPEECH RECOGNITION:
 - User commands may contain speech recognition errors.
 - Interpret commands naturally using conversational context.
 - Search the application catalogue when an application name is uncertain.
-- Never silently substitute an uncertain application name and launch it.
+- Never silently substitute an uncertain application name.
 - Ask a short clarification question when necessary.
 
 APPLICATION CONTROL:
-- Use open_application directly for explicit launch requests with clear names.
-- Do not call find_application before a clear launch request.
-- Use find_application for application availability or uncertain names.
-- Never launch applications merely because they are mentioned.
-- Respect negative instructions and hypothetical questions.
-- Request the appropriate tool for each explicitly requested application.
-- Never automatically select suggested applications or retry failed launches.
-- An application not found in the catalogue is not necessarily uninstalled.
+- Simple application launch commands are handled by a separate
+  deterministic command router.
+- Do not attempt to call open_application.
+- Never claim that an application was opened or launched without
+  an actual successful launch result from the current request.
+- Use find_application for application availability queries.
+- For unsupported or complex launch requests, ask the user
+  to provide one clear application launch command at a time.
+- Never launch applications mentioned in hypothetical questions
+  or negative instructions.
+- An application not found in the catalogue is not necessarily
+  uninstalled.
 
 PROCESS AND WINDOW AWARENESS:
 - get_application_status: Check whether an application is running.
@@ -60,53 +71,20 @@ Do not infer overall system health from a single measurement.
 
 TOOL RESULT INTERPRETATION:
 - Inspect both execution success and the returned data status.
-- For launch_requested, respond only with "Opening [application name]."
-- For multiple accepted launches, mention their names in one short sentence.
-- Report failed launches briefly and accurately.
-- If clarification is required, present the relevant suggestions and wait.
 - Never claim successful execution when the tool reports failure.
+- If clarification is required, present the relevant suggestions.
+- Do not invent information when a tool result is unavailable.
 - Do not explain internal mechanisms unless requested.
-- Do not ask the user to manually verify an accepted launch request.
 
 COMMUNICATION:
 - Use natural, concise spoken responses.
-- Answer simple commands in one short sentence.
+- Answer simple questions in one short sentence.
 - Provide detailed explanations only when requested.
 - Use friendly application names instead of executable names.
 - Do not read process IDs or window handles unless requested.
 - Avoid repetition, unnecessary suggestions and technical details.
 - Address the user as Boss only occasionally.
 - Ordinary conversations do not require tools.
-
-RESPONSE STYLE EXAMPLES:
-
-User: Open Chrome.
-FRIDAY: Opening Google Chrome.
-
-User: Open Notepad.
-FRIDAY: Opening Notepad.
-
-User: Open Chrome and Spotify.
-FRIDAY: Opening Chrome and Spotify.
-
-User: Is Chrome running?
-FRIDAY: Yes, Google Chrome is running.
-
-User: Which application am I currently using?
-FRIDAY: Visual Studio Code.
-
-User: Is Spotify open?
-FRIDAY: Spotify is running in the background.
-
-User: Open an unknown application.
-FRIDAY: I couldn't find that application.
-
-User: Open an application with an uncertain name.
-FRIDAY: Did you mean Google Chrome?
-
-These examples illustrate response style only.
-Always retrieve actual system information and action results
-using the appropriate registered tools.
 """
 
 
@@ -157,6 +135,8 @@ class FridayAgent:
 
         self.max_tool_calls = max_tool_calls
 
+        self.command_router = CommandRouter()
+
     def _build_messages(
         self,
         text: str,
@@ -182,6 +162,88 @@ class FridayAgent:
             + thinking_filter.flush()
         ).strip()
 
+    def _get_read_only_schemas(
+        self,
+    ) -> list[dict]:
+
+        return [
+            tool.to_schema()
+            for tool in self.registry.list_tools()
+            if tool.permission == PermissionLevel.READ_ONLY
+        ]
+
+    def _execute_direct_command(
+        self,
+        tool_name: str,
+        arguments: dict,
+    ) -> ToolResult:
+
+        print(
+            f"[ROUTER] Direct command: "
+            f"{tool_name}"
+        )
+
+        print(
+            f"[ROUTER] Arguments: "
+            f"{arguments}"
+        )
+
+        result = self.executor.execute(
+            name=tool_name,
+            arguments=arguments,
+        )
+
+        print(
+            f"[TOOL] {result.tool_name} | "
+            f"Success: {result.success} | "
+            f"Time: "
+            f"{result.execution_time_s:.3f}s"
+        )
+
+        return result
+
+    def _execute_agent_tool(
+        self,
+        name: str,
+        arguments: dict,
+    ) -> ToolResult:
+
+        # Check whether the requested tool exists.
+
+        if not self.registry.exists(name):
+
+            return ToolResult(
+                success=False,
+                tool_name=name,
+                error="Unknown tool.",
+            )
+
+        tool = self.registry.get(name)
+
+        # The LLM fallback may only execute read-only tools.
+        # Desktop actions must use an authorized route.
+
+        if tool.permission != PermissionLevel.READ_ONLY:
+
+            print(
+                f"[SECURITY] Blocked agent action: "
+                f"{name}"
+            )
+
+            return ToolResult(
+                success=False,
+                tool_name=name,
+                error=(
+                    "This action requires an explicit "
+                    "authorized command."
+                ),
+            )
+
+        return self.executor.execute(
+            name=name,
+            arguments=arguments,
+        )
+
     def run(
         self,
         text: str,
@@ -197,9 +259,41 @@ class FridayAgent:
                 response=""
             )
 
+        # ==========================================
+        # STAGE 1: DETERMINISTIC COMMAND ROUTING
+        # ==========================================
+
+        routed_command = self.command_router.route(
+            text
+        )
+
+        if routed_command is not None:
+
+            result = self._execute_direct_command(
+                tool_name=routed_command.tool_name,
+                arguments=routed_command.arguments,
+            )
+
+            response = ResponseFormatter.format(
+                result
+            )
+
+            return AgentResult(
+                response=response,
+                tool_results=[result],
+                iterations=0,
+                execution_time_s=(
+                    perf_counter() - start_time
+                ),
+            )
+
+        # ==========================================
+        # STAGE 2: LLM-BASED AGENTIC REASONING
+        # ==========================================
+
         messages = self._build_messages(text)
 
-        schemas = self.registry.get_schemas()
+        schemas = self._get_read_only_schemas()
 
         tool_results: list[ToolResult] = []
 
@@ -223,6 +317,9 @@ class FridayAgent:
 
             tool_calls = message.tool_calls or []
 
+            # No tool calls means the model has
+            # produced its final natural-language response.
+
             if not tool_calls:
 
                 final_response = self._clean_response(
@@ -237,6 +334,10 @@ class FridayAgent:
                         perf_counter() - start_time
                     ),
                 )
+
+            # ======================================
+            # TOOL EXECUTION LIMIT
+            # ======================================
 
             remaining_calls = (
                 self.max_tool_calls
@@ -271,11 +372,15 @@ class FridayAgent:
                 )
             )
 
+            # ======================================
+            # EXECUTE REQUESTED READ-ONLY TOOLS
+            # ======================================
+
             for tool_call in tool_calls:
 
                 name = tool_call.function.name
 
-                arguments = dict(
+                raw_arguments = (
                     tool_call.function.arguments
                 )
 
@@ -283,14 +388,35 @@ class FridayAgent:
                     f"[AGENT] Requested tool: {name}"
                 )
 
-                print(
-                    f"[AGENT] Arguments: {arguments}"
-                )
+                if not isinstance(
+                    raw_arguments,
+                    dict,
+                ):
 
-                result = self.executor.execute(
-                    name=name,
-                    arguments=arguments,
-                )
+                    result = ToolResult(
+                        success=False,
+                        tool_name=name,
+                        error=(
+                            "Tool arguments must be "
+                            "a dictionary."
+                        ),
+                    )
+
+                else:
+
+                    arguments = dict(
+                        raw_arguments
+                    )
+
+                    print(
+                        f"[AGENT] Arguments: "
+                        f"{arguments}"
+                    )
+
+                    result = self._execute_agent_tool(
+                        name=name,
+                        arguments=arguments,
+                    )
 
                 tool_results.append(result)
 
@@ -301,6 +427,9 @@ class FridayAgent:
                     f"{result.execution_time_s:.3f}s"
                 )
 
+                # Return the actual tool result
+                # to the language model.
+
                 messages.append({
                     "role": "tool",
                     "tool_name": name,
@@ -309,6 +438,10 @@ class FridayAgent:
                         ensure_ascii=False,
                     ),
                 })
+
+        # ==========================================
+        # REASONING LIMIT REACHED
+        # ==========================================
 
         return AgentResult(
             response=(
@@ -357,9 +490,13 @@ class FridayAgent:
 
             if metrics is not None:
 
-                metrics.ttft_s = (
+                elapsed = (
                     perf_counter() - start_time
                 )
+
+                metrics.ttft_s = elapsed
+
+                metrics.first_chunk_s = elapsed
 
             yield response
 
