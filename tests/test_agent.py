@@ -110,7 +110,7 @@ class TestFridayAgent(unittest.TestCase):
         ]
 
         result = self.agent.run(
-            "What time is it?"
+            "Could you check the local clock for me?"
         )
 
         self.assertEqual(
@@ -296,7 +296,7 @@ class TestFridayAgent(unittest.TestCase):
         ]
 
         self.agent.run(
-            "What is today's date?"
+            "Do you know which day of the month it is right now?"
         )
 
         messages = (
@@ -338,6 +338,60 @@ class TestFridayAgent(unittest.TestCase):
                 executor=self.executor,
                 max_tool_calls=0,
             )
+
+    def test_deterministic_time_and_date_routing(self):
+
+        time_result = self.agent.run("What time is it?")
+        date_result = self.agent.run("What is today's date?")
+
+        self.assertEqual(time_result.iterations, 0)
+        self.assertEqual(len(time_result.tool_results), 1)
+        self.assertEqual(time_result.tool_results[0].tool_name, "get_current_time")
+        self.assertTrue(time_result.tool_results[0].success)
+        self.assertTrue(time_result.response.startswith("It's "))
+
+        self.assertEqual(date_result.iterations, 0)
+        self.assertEqual(len(date_result.tool_results), 1)
+        self.assertEqual(date_result.tool_results[0].tool_name, "get_current_date")
+        self.assertTrue(date_result.tool_results[0].success)
+        self.assertTrue(date_result.response.startswith("Today is "))
+
+        self.llm.client.chat.assert_not_called()
+
+    def test_agent_blocks_non_read_only_tools_from_llm_fallback(self):
+
+        from tools.registry import PermissionLevel, Tool
+
+        safe_handler = Mock(return_value={"status": "launch_requested"})
+        self.registry.register(
+            Tool(
+                name="open_application",
+                description="Launch app",
+                parameters={
+                    "type": "object",
+                    "properties": {"app_name": {"type": "string"}},
+                    "required": ["app_name"],
+                },
+                handler=safe_handler,
+                permission=PermissionLevel.SAFE_ACTION,
+            )
+        )
+
+        self.llm.client.chat.side_effect = [
+            create_response(
+                tool_calls=[
+                    create_tool_call("open_application", {"app_name": "Chrome"})
+                ]
+            ),
+            create_response(content="I can't run that directly without an explicit command."),
+        ]
+
+        result = self.agent.run("Maybe think about opening Chrome?")
+
+        self.assertEqual(len(result.tool_results), 1)
+        self.assertFalse(result.tool_results[0].success)
+        self.assertIn("authorized command", result.tool_results[0].error)
+        safe_handler.assert_not_called()
 
 
 if __name__ == "__main__":

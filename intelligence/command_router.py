@@ -1,7 +1,11 @@
 import re
-
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable, Iterable, Optional
+
+from intelligence.command_preprocessor import (
+    CommandPreprocessor,
+    PreprocessedCommand,
+)
 
 
 @dataclass(frozen=True)
@@ -12,6 +16,8 @@ class RoutedCommand:
     arguments: dict[str, Any] = field(
         default_factory=dict
     )
+
+    preprocessed: Optional[PreprocessedCommand] = None
 
 
 class CommandRouter:
@@ -69,6 +75,48 @@ class CommandRouter:
 
     }
 
+    DEFAULT_KNOWN_ALIASES = (
+        "chrome",
+        "google chrome",
+        "notepad",
+        "calculator",
+        "calc",
+        "spotify",
+        "antigravity",
+        "antigravity ide",
+        "vscode",
+        "vs code",
+        "visual studio code",
+        "edge",
+        "microsoft edge",
+        "msedge",
+        "brave",
+        "brave browser",
+        "file explorer",
+        "explorer",
+        "task manager",
+        "taskmgr",
+        "paint",
+        "mspaint",
+        "discord",
+        "whatsapp",
+    )
+
+    def __init__(
+        self,
+        known_apps_provider: Optional[Callable[[], Iterable[str]]] = None,
+        known_aliases: Optional[Iterable[str]] = None,
+    ):
+        aliases = (
+            self.DEFAULT_KNOWN_ALIASES
+            if known_aliases is None
+            else known_aliases
+        )
+        self.preprocessor = CommandPreprocessor(
+            known_apps_provider=known_apps_provider,
+            known_aliases=aliases,
+        )
+
     def normalize(self, text: str) -> str:
 
         text = text.strip().casefold()
@@ -102,44 +150,36 @@ class CommandRouter:
                 tool_name=tool_name,
             )
 
-        application_match = (
-            self.APPLICATION_PATTERN.fullmatch(
-                normalized
+        preprocessed = self.preprocessor.preprocess(text)
+
+        if preprocessed.normalized_candidate in self.EXACT_COMMANDS:
+            return RoutedCommand(
+                tool_name=self.EXACT_COMMANDS[
+                    preprocessed.normalized_candidate
+                ],
+                preprocessed=preprocessed,
             )
-        )
 
-        if application_match:
+        if preprocessed.is_ambiguous:
+            return RoutedCommand(
+                tool_name="__clarify_application__",
+                arguments={
+                    "reason": preprocessed.ambiguity_reason or "Ambiguous command.",
+                    "original_text": preprocessed.original_text,
+                },
+                preprocessed=preprocessed,
+            )
 
-            app_name = application_match.group(
-                "app_name"
-            ).strip()
-
-            if app_name.endswith(" please"):
-
-                app_name = app_name[:-7].strip()
-
-            if not app_name:
-
-                return None
-
-            if self.UNSAFE_TARGET_PATTERN.search(
-                app_name
-            ):
-
-                return None
-
-            if not re.fullmatch(
-                r"[\w .+-]{1,80}",
-                app_name,
-            ):
-
-                return None
-
+        if (
+            preprocessed.intent == "open_application"
+            and preprocessed.app_name
+        ):
             return RoutedCommand(
                 tool_name="open_application",
                 arguments={
-                    "app_name": app_name,
+                    "app_name": preprocessed.app_name,
                 },
+                preprocessed=preprocessed,
             )
 
         return None

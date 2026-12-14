@@ -37,6 +37,7 @@ from core.session import ConversationSession
 from intelligence.llm import LocalLLM
 from intelligence.conversation import ConversationMemory
 from intelligence.agent import FridayAgent
+from intelligence.command_router import CommandRouter
 
 from speech.vad import VoiceActivityDetector
 from speech.recognizer import SpeechRecognizer
@@ -116,10 +117,23 @@ def main():
         cache_seconds=300,
     )
 
+    # Pre-warm application catalogue once at startup so joined-word
+    # commands and first launches stay fast.
+    app_discovery.discover()
+
     # Initialize application matching
 
     app_matcher = ApplicationMatcher(
         minimum_similarity=0.70,
+    )
+
+    process_manager = ProcessManager(
+        discovery=app_discovery,
+    )
+
+    window_manager = WindowManager(
+        process_manager=process_manager,
+        discovery=app_discovery,
     )
 
     # Initialize application management
@@ -127,6 +141,8 @@ def main():
     app_manager = ApplicationManager(
         discovery=app_discovery,
         matcher=app_matcher,
+        process_manager=process_manager,
+        window_manager=window_manager,
     )
 
     # Register application control tools
@@ -134,12 +150,6 @@ def main():
     register_application_tools(
         registry=registry,
         manager=app_manager,
-    )
-
-    process_manager = ProcessManager()
-
-    window_manager = WindowManager(
-        process_manager=process_manager,
     )
 
     register_process_tools(
@@ -158,6 +168,10 @@ def main():
         permissions=permissions,
     )
 
+    command_router = CommandRouter(
+        known_apps_provider=app_manager.list_applications,
+    )
+
     # Agentic intelligence
 
     agent = FridayAgent(
@@ -166,6 +180,7 @@ def main():
         executor=executor,
         max_iterations=3,
         max_tool_calls=6,
+        command_router=command_router,
     )
 
     print(
@@ -286,6 +301,8 @@ def main():
 
                 memory.clear()
 
+                agent.reset_session()
+
                 session.activate()
 
                 speak(
@@ -375,6 +392,8 @@ def main():
                 session.deactivate()
 
                 memory.clear()
+
+                agent.reset_session()
 
                 print("[MEMORY] Conversation cleared.")
 
@@ -531,6 +550,8 @@ def main():
     finally:
 
         memory.clear()
+
+        agent.reset_session()
 
         wake_engine.stop()
 

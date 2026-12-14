@@ -48,10 +48,13 @@ def register_process_tools(
 
         process_name = window.process_name.casefold()
 
-        application = window_manager.DISPLAY_NAMES.get(
-            process_name,
-            process_name.removesuffix(".exe"),
-        )
+        application = window_manager.DISPLAY_NAMES.get(process_name)
+        if not application and hasattr(window_manager, "resolve_display_name"):
+            resolved = window_manager.resolve_display_name(window.process_name)
+            if isinstance(resolved, str) and resolved:
+                application = resolved
+        if not application:
+            application = process_name.removesuffix(".exe")
 
         return {
             "status": "detected",

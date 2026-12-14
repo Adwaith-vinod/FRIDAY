@@ -1,52 +1,63 @@
+import re
+
+
 class ConversationMemory:
     """
     Manage temporary conversation history for the
     current active FRIDAY session.
     """
 
+    _CONTAMINATING_CLAIMS_RE = re.compile(
+        r"(?:desktop(?: application)? control (?:is not|isn't) available|"
+        r"i (?:can't|cannot) open applications|"
+        r"opening applications (?:is not|isn't) available|"
+        r"couldn't find (?:an application|that application|[\w\s\"']+) in the (?:system )?catalogue)",
+        re.IGNORECASE,
+    )
+
     def __init__(
         self,
         max_turns: int = 6,
         max_history_chars: int = 2400,
     ):
-
         if max_turns <= 0:
-            raise ValueError(
-                "max_turns must be positive."
-            )
+            raise ValueError("max_turns must be positive.")
 
         if max_history_chars <= 0:
-            raise ValueError(
-                "max_history_chars must be positive."
-            )
+            raise ValueError("max_history_chars must be positive.")
 
         self.max_turns = max_turns
         self.max_history_chars = max_history_chars
 
         self._turns: list[tuple[str, str]] = []
 
+    @classmethod
+    def is_contaminated_response(cls, assistant_text: str) -> bool:
+        """Detect known false capability denials that should not poison future turns."""
+        if not assistant_text:
+            return False
+        return bool(cls._CONTAMINATING_CLAIMS_RE.search(assistant_text))
+
     def add_turn(
         self,
         user_text: str,
         assistant_text: str,
     ):
-        """Store one completed question-answer pair."""
-
+        """Store one completed question-answer pair unless it contains false denials."""
         user_text = user_text.strip()
         assistant_text = assistant_text.strip()
 
         if not user_text or not assistant_text:
             return
 
-        self._turns.append(
-            (user_text, assistant_text)
-        )
+        if self.is_contaminated_response(assistant_text):
+            return
 
+        self._turns.append((user_text, assistant_text))
         self._trim_history()
 
     def _trim_history(self):
         """Remove oldest turns when limits are exceeded."""
-
         while len(self._turns) > self.max_turns:
             self._turns.pop(0)
 
@@ -58,7 +69,6 @@ class ConversationMemory:
 
     def _history_size(self) -> int:
         """Calculate the total stored character count."""
-
         return sum(
             len(user_text) + len(assistant_text)
             for user_text, assistant_text in self._turns
@@ -69,27 +79,19 @@ class ConversationMemory:
         max_chars: int | None = None,
     ) -> list[dict[str, str]]:
         """Return recent conversation history in LLM format."""
-
         turns = self._turns
 
         if max_chars is not None:
-
             remaining = max(0, max_chars)
             selected_turns = []
 
             for user_text, assistant_text in reversed(turns):
-
-                turn_size = (
-                    len(user_text) + len(assistant_text)
-                )
+                turn_size = len(user_text) + len(assistant_text)
 
                 if turn_size > remaining:
                     break
 
-                selected_turns.append(
-                    (user_text, assistant_text)
-                )
-
+                selected_turns.append((user_text, assistant_text))
                 remaining -= turn_size
 
             turns = list(reversed(selected_turns))
@@ -97,7 +99,6 @@ class ConversationMemory:
         messages = []
 
         for user_text, assistant_text in turns:
-
             messages.append({
                 "role": "user",
                 "content": user_text,
@@ -112,17 +113,14 @@ class ConversationMemory:
 
     def clear(self):
         """Clear the current conversation history."""
-
         self._turns.clear()
 
     @property
     def turn_count(self) -> int:
         """Return the number of stored conversation turns."""
-
         return len(self._turns)
 
     @property
     def history_chars(self) -> int:
         """Return the current conversation size."""
-
         return self._history_size()

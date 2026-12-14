@@ -14,6 +14,16 @@ class ToolResult:
     data: Any = None
     error: str | None = None
     execution_time_s: float = 0.0
+    action_outcome: str | None = None
+
+    def __post_init__(self):
+        if self.action_outcome is None:
+            if isinstance(self.data, dict) and isinstance(self.data.get("status"), str):
+                self.action_outcome = self.data["status"]
+            elif self.success:
+                self.action_outcome = "completed"
+            else:
+                self.action_outcome = "failed"
 
 
 class ToolExecutor:
