@@ -8,6 +8,12 @@ from desktop.discovery import ApplicationDiscovery
 from desktop.app_matcher import ApplicationMatcher
 from desktop.app_manager import ApplicationManager
 
+from desktop.process_manager import ProcessManager
+
+from desktop.window_manager import WindowManager
+
+from tools.process_tools import register_process_tools
+
 from tools.application_tools import (
     register_application_tools,
 )
@@ -128,6 +134,18 @@ def main():
     register_application_tools(
         registry=registry,
         manager=app_manager,
+    )
+
+    process_manager = ProcessManager()
+
+    window_manager = WindowManager(
+        process_manager=process_manager,
+    )
+
+    register_process_tools(
+        registry=registry,
+        process_manager=process_manager,
+        window_manager=window_manager,
     )
     # Permission management
 
