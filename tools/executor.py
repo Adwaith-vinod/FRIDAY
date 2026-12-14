@@ -1,9 +1,9 @@
 from dataclasses import dataclass
-from typing import Any
 from time import perf_counter
+from typing import Any, Optional
 
+from tools.permissions import ConfirmationAuthorization, PermissionManager
 from tools.registry import ToolRegistry
-from tools.permissions import PermissionManager
 
 
 @dataclass
@@ -33,7 +33,6 @@ class ToolExecutor:
         registry: ToolRegistry,
         permissions: PermissionManager,
     ):
-
         self.registry = registry
         self.permissions = permissions
 
@@ -42,32 +41,19 @@ class ToolExecutor:
         schema: dict,
         arguments: dict,
     ):
-
         if not isinstance(arguments, dict):
-
-            raise TypeError(
-                "Tool arguments must be a dictionary."
-            )
+            raise TypeError("Tool arguments must be a dictionary.")
 
         properties = schema.get("properties", {})
-
         required = schema.get("required", [])
 
         for name in required:
-
             if name not in arguments:
-
-                raise ValueError(
-                    f"Missing required argument: {name}"
-                )
+                raise ValueError(f"Missing required argument: {name}")
 
         for name, value in arguments.items():
-
             if name not in properties:
-
-                raise ValueError(
-                    f"Unexpected argument: {name}"
-                )
+                raise ValueError(f"Unexpected argument: {name}")
 
             expected_type = properties[name].get("type")
 
@@ -81,55 +67,48 @@ class ToolExecutor:
             }
 
             if expected_type not in type_map:
+                raise ValueError(f"Unsupported argument type: {expected_type}")
 
-                raise ValueError(
-                    f"Unsupported argument type: {expected_type}"
-                )
+            valid = isinstance(value, type_map[expected_type])
 
-            valid = isinstance(
-                value,
-                type_map[expected_type],
-            )
-
-            if expected_type in ("integer", "number"):
-
-                if isinstance(value, bool):
-
-                    valid = False
+            if expected_type in ("integer", "number") and isinstance(value, bool):
+                valid = False
 
             if not valid:
-
-                raise TypeError(
-                    f"Invalid type for argument: {name}"
-                )
+                raise TypeError(f"Invalid type for argument: {name}")
 
     def execute(
         self,
         name: str,
         arguments: dict | None = None,
+        authorization: Optional[ConfirmationAuthorization] = None,
+        session_id: Optional[str] = None,
     ) -> ToolResult:
-
         start_time = perf_counter()
 
         if arguments is None:
-
             arguments = {}
 
         try:
-
             tool = self.registry.get(name)
 
-            decision = self.permissions.evaluate(tool)
+            try:
+                decision = self.permissions.evaluate(
+                    tool,
+                    authorization=authorization,
+                    arguments=arguments,
+                    session_id=session_id,
+                )
+            except TypeError:
+                # Backward compatibility for simple mocked PermissionManager subclasses.
+                decision = self.permissions.evaluate(tool)
 
             if not decision.allowed:
-
                 return ToolResult(
                     success=False,
                     tool_name=name,
                     error=decision.reason,
-                    execution_time_s=(
-                        perf_counter() - start_time
-                    ),
+                    execution_time_s=perf_counter() - start_time,
                 )
 
             self._validate_arguments(
@@ -143,18 +122,13 @@ class ToolExecutor:
                 success=True,
                 tool_name=name,
                 data=data,
-                execution_time_s=(
-                    perf_counter() - start_time
-                ),
+                execution_time_s=perf_counter() - start_time,
             )
 
         except Exception as error:
-
             return ToolResult(
                 success=False,
                 tool_name=name,
                 error=str(error),
-                execution_time_s=(
-                    perf_counter() - start_time
-                ),
+                execution_time_s=perf_counter() - start_time,
             )

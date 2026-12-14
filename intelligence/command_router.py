@@ -73,6 +73,29 @@ class CommandRouter:
         "which app am i using": "get_active_window",
         "what is the active window": "get_active_window",
 
+        "show desktop": "show_desktop",
+        "show the desktop": "show_desktop",
+        "go to desktop": "show_desktop",
+        "go to the desktop": "show_desktop",
+        "minimize all windows": "show_desktop",
+        "minimise all windows": "show_desktop",
+
+        "switch back to the previous application": "switch_previous_window",
+        "switch back to previous application": "switch_previous_window",
+        "switch to the previous application": "switch_previous_window",
+        "switch to previous application": "switch_previous_window",
+        "switch back to the previous window": "switch_previous_window",
+        "switch to the previous window": "switch_previous_window",
+        "switch to previous window": "switch_previous_window",
+        "return to the previous window": "switch_previous_window",
+        "return to previous window": "switch_previous_window",
+        "return to the previous application": "switch_previous_window",
+        "return to previous application": "switch_previous_window",
+        "go back to the previous application": "switch_previous_window",
+        "go back to the previous window": "switch_previous_window",
+        "previous window": "switch_previous_window",
+        "previous application": "switch_previous_window",
+
     }
 
     DEFAULT_KNOWN_ALIASES = (
@@ -102,6 +125,15 @@ class CommandRouter:
         "whatsapp",
     )
 
+    _WINDOW_INTENTS = frozenset({
+        "open_application",
+        "minimize_window",
+        "maximize_window",
+        "restore_window",
+        "focus_window",
+        "prepare_close_window",
+    })
+
     def __init__(
         self,
         known_apps_provider: Optional[Callable[[], Iterable[str]]] = None,
@@ -118,37 +150,24 @@ class CommandRouter:
         )
 
     def normalize(self, text: str) -> str:
-
         text = text.strip().casefold()
-
-        text = text.replace("’", "'")
-
+        text = text.replace("\u2019", "'")
         text = re.sub(r"\s+", " ", text)
-
         text = text.rstrip(".?!").strip()
-
         return text
 
     def route(
         self,
         text: str,
     ) -> RoutedCommand | None:
-
         normalized = self.normalize(text)
 
         if not normalized:
-
             return None
 
-        tool_name = self.EXACT_COMMANDS.get(
-            normalized
-        )
-
+        tool_name = self.EXACT_COMMANDS.get(normalized)
         if tool_name:
-
-            return RoutedCommand(
-                tool_name=tool_name,
-            )
+            return RoutedCommand(tool_name=tool_name)
 
         preprocessed = self.preprocessor.preprocess(text)
 
@@ -170,15 +189,10 @@ class CommandRouter:
                 preprocessed=preprocessed,
             )
 
-        if (
-            preprocessed.intent == "open_application"
-            and preprocessed.app_name
-        ):
+        if preprocessed.intent in self._WINDOW_INTENTS:
             return RoutedCommand(
-                tool_name="open_application",
-                arguments={
-                    "app_name": preprocessed.app_name,
-                },
+                tool_name=preprocessed.intent,
+                arguments=dict(preprocessed.arguments),
                 preprocessed=preprocessed,
             )
 

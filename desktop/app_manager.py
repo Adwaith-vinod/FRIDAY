@@ -180,6 +180,7 @@ class ApplicationManager:
     def open_application(
         self,
         app_name: str,
+        new_window: bool = False,
     ) -> dict:
         total_start = perf_counter()
 
@@ -218,6 +219,71 @@ class ApplicationManager:
             }
 
         application = match.application
+        if not new_window and self.window_manager is not None:
+            existing_windows = self.window_manager.find_application_windows(
+                application.name
+            )
+            if len(existing_windows) == 1:
+                focus_result = self.window_manager.focus_window(
+                    application.name,
+                    hwnd=existing_windows[0].hwnd,
+                )
+                status = focus_result.get("status")
+                if status == "focused":
+                    return {
+                        "status": (
+                            "already_focused"
+                            if focus_result.get("already_focused")
+                            else "focused"
+                        ),
+                        "name": application.name,
+                        "application": application.name,
+                        "already_running": True,
+                        "hwnd": focus_result.get("hwnd"),
+                    }
+                return focus_result
+
+            if len(existing_windows) > 1:
+                active_window = self.window_manager.get_active_window()
+                if active_window is not None and any(
+                    w.hwnd == active_window.hwnd and w.pid == active_window.pid
+                    for w in existing_windows
+                ):
+                    return {
+                        "status": "already_focused",
+                        "name": application.name,
+                        "application": application.name,
+                        "already_running": True,
+                        "hwnd": active_window.hwnd,
+                    }
+
+                snapshot_fn = getattr(
+                    self.window_manager,
+                    "_window_snapshot",
+                    None,
+                )
+                windows_payload = [
+                    snapshot_fn(w)
+                    if callable(snapshot_fn)
+                    else {
+                        "hwnd": w.hwnd,
+                        "pid": w.pid,
+                        "title": w.title,
+                        "process_name": w.process_name,
+                        "application": application.name,
+                    }
+                    for w in existing_windows
+                ]
+                return {
+                    "status": "clarification_required",
+                    "clarification_kind": "window_selection",
+                    "name": application.name,
+                    "application": application.name,
+                    "requested_name": app_name,
+                    "window_count": len(existing_windows),
+                    "windows": windows_payload,
+                }
+
         t_val0 = perf_counter()
         val_status, val_reason = self._validate_before_launch(application)
         validate_s = perf_counter() - t_val0
@@ -278,6 +344,17 @@ class ApplicationManager:
                 "message": val_reason or "Application launch file is unavailable.",
             }
 
+        running_without_window = False
+        if not new_window and self.window_manager is not None:
+            if self.process_manager is not None:
+                try:
+                    running_procs = self.process_manager.find_processes(
+                        application.name
+                    )
+                    running_without_window = bool(running_procs)
+                except Exception:
+                    running_without_window = False
+
         t_launch0 = perf_counter()
         try:
             os.startfile(str(Path(application.launch_path)))
@@ -329,6 +406,8 @@ class ApplicationManager:
         return {
             "status": "launch_requested",
             "name": application.name,
+            "new_window": new_window,
+            "running_without_detected_window": running_without_window,
             "timings_ms": {
                 "discovery": round(discovery_s * 1000.0, 2),
                 "match": round(match_s * 1000.0, 2),

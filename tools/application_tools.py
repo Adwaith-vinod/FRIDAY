@@ -42,6 +42,28 @@ def register_application_tools(
         )
     )
 
+    open_app_parameters = {
+        "type": "object",
+        "properties": {
+            "app_name": {
+                "type": "string",
+                "description": (
+                    "The name of the Windows "
+                    "application requested by the user."
+                ),
+            },
+            "new_window": {
+                "type": "boolean",
+                "description": (
+                    "Whether the user explicitly asked "
+                    "to open a new window."
+                ),
+            },
+        },
+        "required": ["app_name"],
+        "additionalProperties": False,
+    }
+
     registry.register(
         Tool(
             name="open_application",
@@ -56,7 +78,7 @@ def register_application_tools(
                 "A launch_requested status does not confirm "
                 "that the application window appeared."
             ),
-            parameters=app_name_parameters,
+            parameters=open_app_parameters,
             handler=manager.open_application,
             permission=PermissionLevel.SAFE_ACTION,
         )

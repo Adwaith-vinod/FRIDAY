@@ -13,6 +13,7 @@ from desktop.process_manager import ProcessManager
 from desktop.window_manager import WindowManager
 
 from tools.process_tools import register_process_tools
+from tools.window_tools import register_window_tools
 
 from tools.application_tools import (
     register_application_tools,
@@ -157,6 +158,11 @@ def main():
         process_manager=process_manager,
         window_manager=window_manager,
     )
+
+    register_window_tools(
+        registry=registry,
+        manager=window_manager,
+    )
     # Permission management
 
     permissions = PermissionManager()
@@ -181,6 +187,7 @@ def main():
         max_iterations=3,
         max_tool_calls=6,
         command_router=command_router,
+        window_manager=window_manager,
     )
 
     print(

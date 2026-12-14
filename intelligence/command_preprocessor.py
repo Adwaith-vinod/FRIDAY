@@ -14,29 +14,16 @@ class PreprocessedCommand:
     arguments: dict[str, Any] = field(default_factory=dict)
     is_ambiguous: bool = False
     ambiguity_reason: Optional[str] = None
+    target_ref: Optional[str] = None  # "foreground" | "last_controlled" | None
 
 
 class CommandPreprocessor:
     """Normalize speech transcripts cleanly without mutating conversational inputs."""
 
-    _COMMAND_VERBS = ("open", "launch", "start")
-
-    _POLITE_PREFIX_RE = re.compile(
-        r"^(?:(?:can|could|would|will)\s+you\s+)?"
-        r"(?:please[\s,;:]+)?",
-        re.IGNORECASE,
-    )
-
-    _VERB_WITH_SEPARATORS_RE = re.compile(
-        r"^(?P<verb>open|launch|start)"
-        r"(?:[\s,;:\-]+(?P<rest>.+)|(?P<joined>[A-Za-z0-9].+))$",
-        re.IGNORECASE,
-    )
-
     _EXPLICIT_NEGATION_OR_QUESTION_RE = re.compile(
         r"^(?:don't|dont|do\s+not|never|not|why|how|what|when|where|who|"
         r"should|explain|if|suppose|imagine|i\s+opened|we\s+opened|they\s+opened|"
-        r"you\s+opened)\b",
+        r"you\s+opened|i\s+(?:don't|dont|do\s+not|wouldn't|would\s+not|never)\s+want)\b",
         re.IGNORECASE,
     )
 
@@ -45,6 +32,14 @@ class CommandPreprocessor:
         r"not|never|don't|dont|do\s+not|instead|because|when|"
         r"is|are|was|were|has|have|had|does|do|did|will|would|"
         r"should|can|could|may|might|must)\b",
+        re.IGNORECASE,
+    )
+
+    _COMPOUND_DESKTOP_COMMAND_RE = re.compile(
+        r"\b(?:open|launch|start|close|exit|quit|minimize|minimise|"
+        r"maximize|maximise|restore|focus|switch\s+to|bring)\b.+\b(?:and|then)\b.+\b"
+        r"(?:open|launch|start|close|exit|quit|minimize|minimise|"
+        r"maximize|maximise|restore|focus|switch\s+to|bring|[a-z]+)\b",
         re.IGNORECASE,
     )
 
@@ -62,6 +57,29 @@ class CommandPreprocessor:
         "the door",
         "a window",
         "the window",
+        "desktop",
+        "the desktop",
+        "sleep",
+        "bed",
+    })
+
+    _FOREGROUND_REFS = frozenset({
+        "this window",
+        "the current window",
+        "current window",
+        "this application",
+        "the current application",
+        "current application",
+        "this app",
+        "the current app",
+        "current app",
+    })
+
+    _LAST_CONTROLLED_REFS = frozenset({
+        "it",
+        "that window",
+        "that application",
+        "that app",
     })
 
     _CONVERSATIONAL_STOPWORDS = frozenset({
@@ -90,6 +108,95 @@ class CommandPreprocessor:
         "\u00a0": " ",
     })
 
+    _WINDOW_PHRASE_PATTERNS: tuple[tuple[str, re.Pattern[str], dict[str, Any]], ...] = (
+        (
+            "open_application",
+            re.compile(
+                r"^(?:open|launch|start)[\s,;]+(?:a\s+new|another)\s+(?P<target>.+?)\s+window$",
+                re.IGNORECASE,
+            ),
+            {"new_window": True},
+        ),
+        (
+            "minimize_window",
+            re.compile(
+                r"^(?:minimize|minimise)(?:[\s,;:\-]+(?P<target>.+)|(?P<joined>[A-Za-z0-9].+))$",
+                re.IGNORECASE,
+            ),
+            {},
+        ),
+        (
+            "maximize_window",
+            re.compile(
+                r"^(?:maximize|maximise)(?:[\s,;:\-]+(?P<target>.+)|(?P<joined>[A-Za-z0-9].+))$",
+                re.IGNORECASE,
+            ),
+            {},
+        ),
+        (
+            "maximize_window",
+            re.compile(
+                r"^make[\s,;]+(?P<target>.+?)\s+(?:full\s*size|fullscreen|full\s+screen)$",
+                re.IGNORECASE,
+            ),
+            {},
+        ),
+        (
+            "restore_window",
+            re.compile(
+                r"^return[\s,;]+(?P<target>.+?)\s+to\s+normal\s+size$",
+                re.IGNORECASE,
+            ),
+            {"normal_size": True},
+        ),
+        (
+            "restore_window",
+            re.compile(
+                r"^unmaximize[\s,;:\-]+(?P<target>.+)$",
+                re.IGNORECASE,
+            ),
+            {"normal_size": True},
+        ),
+        (
+            "restore_window",
+            re.compile(
+                r"^restore(?:[\s,;:\-]+(?P<target>.+)|(?P<joined>[A-Za-z0-9].+))$",
+                re.IGNORECASE,
+            ),
+            {"normal_size": False},
+        ),
+        (
+            "focus_window",
+            re.compile(
+                r"^bring[\s,;]+(?P<target>.+?)\s+(?:to\s+(?:the\s+)?front|forward|back)$",
+                re.IGNORECASE,
+            ),
+            {},
+        ),
+        (
+            "focus_window",
+            re.compile(
+                r"^(?:switch\s+to|focus\s+on|focus|go\s+to)(?:[\s,;:\-]+(?P<target>.+)|(?P<joined>[A-Za-z0-9].+))$",
+                re.IGNORECASE,
+            ),
+            {},
+        ),
+        (
+            "prepare_close_window",
+            re.compile(
+                r"^(?:close|exit|quit)(?:[\s,;:\-]+(?P<target>.+)|(?P<joined>[A-Za-z0-9].+))$",
+                re.IGNORECASE,
+            ),
+            {},
+        ),
+    )
+
+    _OPEN_VERB_RE = re.compile(
+        r"^(?P<verb>open|launch|start)"
+        r"(?:[\s,;:\-]+(?P<rest>.+)|(?P<joined>[A-Za-z0-9].+))$",
+        re.IGNORECASE,
+    )
+
     def __init__(
         self,
         known_apps_provider: Optional[Callable[[], Iterable[str]]] = None,
@@ -108,11 +215,9 @@ class CommandPreprocessor:
 
     def _clean_unicode_and_spaces(self, text: str) -> str:
         cleaned = text.translate(self._UNICODE_REPLACEMENTS)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
-        return cleaned
+        return re.sub(r"\s+", " ", cleaned).strip()
 
     def _strip_outer_punctuation(self, text: str) -> str:
-        # Remove trailing sentence punctuation and stray commas at edges.
         return text.strip(" \t\r\n.,?!;:\"'")
 
     def _known_target_keys(self) -> dict[str, str]:
@@ -146,7 +251,6 @@ class CommandPreprocessor:
         if key in targets:
             return targets[key]
 
-        # Also handle joined multi-word camelCase like "OpenVisualStudioCode"
         spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", suffix).strip().casefold()
         spaced_key = self._canonical_key(spaced)
         if spaced_key in targets:
@@ -154,11 +258,13 @@ class CommandPreprocessor:
 
         return None
 
-    def _detect_ambiguous_leading_phrase(self, normalized_text: str) -> Optional[PreprocessedCommand]:
+    def _detect_ambiguous_leading_phrase(
+        self,
+        normalized_text: str,
+    ) -> Optional[PreprocessedCommand]:
         """Detect patterns like 'Edge, Open, Antigravity' without executing either."""
-        # Look for a verb appearing after a leading comma/phrase, e.g. "edge, open, antigravity".
         match = re.match(
-            r"^(?P<prefix>[^,;]+)[,;]+\s*(?P<verb>open|launch|start)[\s,;]+(?P<target>.+)$",
+            r"^(?P<prefix>[^,;]+)[,;]+\s*(?P<verb>open|launch|start|close|minimize|minimise|maximize|maximise|restore)[\s,;]+(?P<target>.+)$",
             normalized_text,
             re.IGNORECASE,
         )
@@ -166,11 +272,9 @@ class CommandPreprocessor:
             return None
 
         prefix = match.group("prefix").strip().casefold()
-        # Ignore harmless polite/wake words as prefix.
         if prefix in {"friday", "hey friday", "please", "okay", "ok", "now", "well"}:
             return None
 
-        # Only treat as ambiguous if prefix isn't a question/negation starter.
         if self._EXPLICIT_NEGATION_OR_QUESTION_RE.search(prefix):
             return None
 
@@ -181,6 +285,75 @@ class CommandPreprocessor:
             is_ambiguous=True,
             ambiguity_reason="Multiple possible application targets or leading context.",
         )
+
+    def _strip_polite_wrappers(self, text: str) -> str:
+        result = self._strip_outer_punctuation(text)
+        for _ in range(2):
+            m = re.match(
+                r"^(?:(?:can|could|would|will)\s+you[\s,;]*|please[\s,;]+)(?P<rest>.+)$",
+                result,
+                re.IGNORECASE,
+            )
+            if not m:
+                break
+            result = m.group("rest").strip(" ,;:")
+        result = re.sub(
+            r"[\s,;]+(?:please|instead)$",
+            "",
+            result,
+            flags=re.IGNORECASE,
+        ).strip(" ,;:")
+        return result
+
+    def _validate_target(
+        self,
+        raw_target: Optional[str],
+        raw_joined: Optional[str],
+        allow_contextual: bool = False,
+    ) -> tuple[Optional[str], Optional[str], bool]:
+        """Return (resolved_app_name, target_ref, is_comma_ambiguous)."""
+        if raw_joined is not None:
+            resolved = self._resolve_joined_target(raw_joined)
+            return resolved, None, False
+
+        if raw_target is None:
+            return None, None, False
+
+        cleaned = self._strip_outer_punctuation(raw_target).casefold()
+        if "," in cleaned or ";" in cleaned:
+            return None, None, True
+
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            return None, None, False
+
+        if allow_contextual:
+            if cleaned in self._FOREGROUND_REFS:
+                return None, "foreground", False
+            if cleaned in self._LAST_CONTROLLED_REFS:
+                return None, "last_controlled", False
+
+        if cleaned in self._NON_APP_PHRASES or cleaned.startswith("source "):
+            return None, None, False
+
+        if self._UNSAFE_TARGET_CONNECTOR_RE.search(cleaned):
+            return None, None, False
+
+        if not re.fullmatch(r"[\w .+-]{1,80}", cleaned):
+            return None, None, False
+
+        return cleaned, None, False
+
+    def is_compound_desktop_command(self, text: str) -> bool:
+        """Detect unsupported multi-action desktop commands like 'Close Chrome and Notepad'."""
+        if not text or not text.strip():
+            return False
+        cleaned = self._strip_outer_punctuation(
+            self._clean_unicode_and_spaces(text).casefold()
+        )
+        if self._EXPLICIT_NEGATION_OR_QUESTION_RE.search(cleaned):
+            return False
+        return bool(self._COMPOUND_DESKTOP_COMMAND_RE.search(cleaned))
 
     def preprocess(self, original_text: str) -> PreprocessedCommand:
         """Analyze raw transcript and return normalized command metadata safely."""
@@ -200,14 +373,12 @@ class CommandPreprocessor:
                 normalized_candidate="",
             )
 
-        # Reject obvious questions, negatives, conditionals, and past-tense statements early.
         if self._EXPLICIT_NEGATION_OR_QUESTION_RE.search(stripped):
             return PreprocessedCommand(
                 original_text=original_text,
                 normalized_candidate=stripped,
             )
 
-        # Check ambiguous leading-target phrasing such as "Edge, Open, Antigravity".
         ambiguous = self._detect_ambiguous_leading_phrase(stripped)
         if ambiguous is not None:
             return PreprocessedCommand(
@@ -218,57 +389,66 @@ class CommandPreprocessor:
                 ambiguity_reason=ambiguous.ambiguity_reason,
             )
 
-        # Strip optional polite prefix ("can you please ", "could you ", "please, ").
-        without_polite = stripped
-        # Loop at most twice for "can you, please, open ...".
-        for _ in range(2):
-            m_polite = re.match(
-                r"^(?:(?:can|could|would|will)\s+you[\s,;]*|please[\s,;]+)(?P<rest>.+)$",
-                without_polite,
-                re.IGNORECASE,
+        exact_candidate = re.sub(
+            r"\s+",
+            " ",
+            self._strip_polite_wrappers(stripped),
+        ).strip(" .,?!")
+
+        tail_candidate = self._strip_polite_wrappers(cleaned)
+
+        # 1. Check window management & explicit new-window phrases first.
+        for intent, pattern, extra_args in self._WINDOW_PHRASE_PATTERNS:
+            m = pattern.fullmatch(tail_candidate)
+            if not m:
+                continue
+
+            groups = m.groupdict()
+            raw_target = groups.get("target")
+            raw_joined = groups.get("joined")
+            allow_ctx = intent != "open_application"
+
+            app_name, target_ref, comma_ambig = self._validate_target(
+                raw_target,
+                raw_joined,
+                allow_contextual=allow_ctx,
             )
-            if not m_polite:
-                break
-            without_polite = m_polite.group("rest").strip(" ,;:")
+            if comma_ambig:
+                return PreprocessedCommand(
+                    original_text=original_text,
+                    normalized_candidate=exact_candidate,
+                    intent="clarify_application",
+                    is_ambiguous=True,
+                    ambiguity_reason="Multiple comma-separated targets in command.",
+                )
 
-        # Strip trailing polite/replacement suffix ("open chrome, please", "open chrome instead").
-        without_polite = re.sub(
-            r"[\s,;]+(?:please|instead)$",
-            "",
-            without_polite,
-            flags=re.IGNORECASE,
-        ).strip()
+            if target_ref is not None:
+                return PreprocessedCommand(
+                    original_text=original_text,
+                    normalized_candidate=exact_candidate,
+                    intent=intent,
+                    arguments=dict(extra_args),
+                    target_ref=target_ref,
+                )
 
-        # Check for exact-command compatibility (normalized without inner commas at start/end).
-        exact_candidate = re.sub(r"\s+", " ", without_polite).strip(" .,?!")
+            if app_name is not None:
+                args = {"app_name": app_name}
+                args.update(extra_args)
+                return PreprocessedCommand(
+                    original_text=original_text,
+                    normalized_candidate=exact_candidate,
+                    intent=intent,
+                    app_name=app_name,
+                    arguments=args,
+                )
 
-        # Attempt application-launch verb matching on the original-case tail (for camelCase)
-        # after stripping the polite prefix in case-insensitive manner.
-        prefix_len = len(stripped) - len(without_polite)
-        original_tail = self._strip_outer_punctuation(cleaned)
-        if prefix_len > 0:
-            # Strip matching polite prefix cleanly from cleaned preserving case for camelCase check.
-            tail_candidate = re.sub(
-                r"^(?:(?:can|could|would|will)\s+you[\s,;]*|please[\s,;]+)+",
-                "",
-                original_tail,
-                flags=re.IGNORECASE,
+            return PreprocessedCommand(
+                original_text=original_text,
+                normalized_candidate=exact_candidate,
             )
-            tail_candidate = re.sub(
-                r"[\s,;]+(?:please|instead)$",
-                "",
-                tail_candidate,
-                flags=re.IGNORECASE,
-            ).strip(" ,;:")
-        else:
-            tail_candidate = re.sub(
-                r"[\s,;]+(?:please|instead)$",
-                "",
-                original_tail,
-                flags=re.IGNORECASE,
-            ).strip(" ,;:")
 
-        verb_match = self._VERB_WITH_SEPARATORS_RE.fullmatch(tail_candidate)
+        # 2. Standard open / launch / start application matching.
+        verb_match = self._OPEN_VERB_RE.fullmatch(tail_candidate)
         if not verb_match:
             return PreprocessedCommand(
                 original_text=original_text,
@@ -276,57 +456,26 @@ class CommandPreprocessor:
             )
 
         verb = verb_match.group("verb").casefold()
-        raw_rest = verb_match.group("rest")
-        raw_joined = verb_match.group("joined")
+        app_name, _, comma_ambig = self._validate_target(
+            verb_match.group("rest"),
+            verb_match.group("joined"),
+            allow_contextual=False,
+        )
+        if comma_ambig:
+            return PreprocessedCommand(
+                original_text=original_text,
+                normalized_candidate=exact_candidate,
+                intent="clarify_application",
+                is_ambiguous=True,
+                ambiguity_reason="Multiple comma-separated targets in command.",
+            )
 
-        if raw_joined is not None:
-            resolved = self._resolve_joined_target(raw_joined)
-            if resolved is None:
-                # Do not blindly split ordinary words like "openness" or unknown tokens.
-                return PreprocessedCommand(
-                    original_text=original_text,
-                    normalized_candidate=exact_candidate,
-                )
-            app_name = resolved
-        else:
-            app_name = self._strip_outer_punctuation(raw_rest).casefold()
-            # Collapse internal commas/spaces only if it doesn't hide multiple targets.
-            # Example: "open, antigravity" -> raw_rest is "antigravity" (comma was before app).
-            # If raw_rest itself contains a comma (e.g. "open chrome, notepad"), reject as ambiguous!
-            if "," in app_name or ";" in app_name:
-                return PreprocessedCommand(
-                    original_text=original_text,
-                    normalized_candidate=f"{verb} {app_name}",
-                    intent="clarify_application",
-                    is_ambiguous=True,
-                    ambiguity_reason="Multiple comma-separated targets in command.",
-                )
-            app_name = re.sub(r"\s+", " ", app_name).strip()
-
-        if (
-            not app_name
-            or app_name in self._NON_APP_PHRASES
-            or app_name.startswith("source ")
-        ):
+        if app_name is None:
             return PreprocessedCommand(
                 original_text=original_text,
                 normalized_candidate=exact_candidate,
             )
 
-        if self._UNSAFE_TARGET_CONNECTOR_RE.search(app_name):
-            return PreprocessedCommand(
-                original_text=original_text,
-                normalized_candidate=exact_candidate,
-            )
-
-        # Reject arbitrary file paths or executable command lines.
-        if not re.fullmatch(r"[\w .+-]{1,80}", app_name):
-            return PreprocessedCommand(
-                original_text=original_text,
-                normalized_candidate=exact_candidate,
-            )
-
-        # Normalize "open,   File   Explorer" -> "open file explorer".
         normalized_cmd = f"{verb} {app_name}"
         return PreprocessedCommand(
             original_text=original_text,

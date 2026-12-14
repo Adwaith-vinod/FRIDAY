@@ -40,20 +40,23 @@ SPEECH RECOGNITION:
 - Never silently substitute an uncertain application name.
 - Ask a short clarification question when necessary.
 
-APPLICATION CONTROL:
-- Application discovery and opening discovered Windows applications ARE supported.
+APPLICATION AND WINDOW CONTROL:
+- Application discovery, opening discovered Windows applications, and window
+  management (minimize, maximize, restore, focus, graceful close with
+  confirmation, show desktop, previous window) ARE supported.
 - Never claim that desktop application control or opening applications is unavailable.
-- Simple application launch commands and pending action confirmations are handled
-  by a separate deterministic router.
-- Do not attempt to call open_application.
-- Never claim that an application was opened or launched without
-  an actual successful launch result from the current request.
+- Simple application launch and window commands and pending action confirmations
+  are handled by a separate deterministic router.
+- Do not attempt to call open_application, minimize_window, maximize_window,
+  restore_window, focus_window, close_window, show_desktop, or switch_previous_window.
+- Never claim that an application was opened, switched, minimized, maximized,
+  restored, or closed without an actual execution result from the current request.
 - Never claim an application is missing or not found in the catalogue unless
   find_application or open_application actually ran in this request.
 - Use find_application for application availability queries.
-- For unsupported or complex launch requests, ask the user
-  to provide one clear application launch command at a time.
-- Never launch applications mentioned in hypothetical questions
+- For unsupported or complex compound requests, ask the user
+  to provide one clear command at a time.
+- Never launch or close applications mentioned in hypothetical questions
   or negative instructions.
 - An application not found in the catalogue is not necessarily
   uninstalled.
@@ -113,7 +116,7 @@ class FridayAgent:
         r"(?:couldn't find (?:an application|that application|[\w\s\"']+) in the (?:system )?catalogue|"
         r"not found in the (?:system )?catalogue|"
         r"desktop(?: application)? control (?:is not|isn't) available|"
-        r"\b(?:i've opened|i have opened|opening [a-z0-9 ]+\.$))",
+        r"\b(?:i've opened|i have opened|i've closed|i have closed|opening [a-z0-9 ]+\.$))",
         re.IGNORECASE,
     )
 
@@ -123,7 +126,23 @@ class FridayAgent:
         "get_application_status",
         "get_application_window_status",
         "list_open_applications",
+        "minimize_window",
+        "maximize_window",
+        "restore_window",
+        "focus_window",
+        "prepare_close_window",
+        "close_window",
     })
+
+    _ORDINAL_LABELS = {
+        0: "first",
+        1: "second",
+        2: "third",
+        3: "fourth",
+        4: "fifth",
+    }
+
+    _CLOSE_TTL_SECONDS = 30.0
 
     def __init__(
         self,
@@ -135,6 +154,7 @@ class FridayAgent:
         command_router: Optional[CommandRouter] = None,
         pending_actions: Optional[PendingActionManager] = None,
         action_context: Optional[ActionContext] = None,
+        window_manager=None,
     ):
         if max_iterations <= 0:
             raise ValueError("max_iterations must be positive.")
@@ -163,6 +183,7 @@ class FridayAgent:
             if action_context is not None
             else ActionContext()
         )
+        self.window_manager = window_manager
 
     def reset_session(self) -> None:
         """Clear pending actions and recent action workflow state across session transitions."""
@@ -212,14 +233,29 @@ class FridayAgent:
         self,
         tool_name: str,
         arguments: dict,
+        authorization=None,
     ) -> ToolResult:
         print(f"[ROUTER] Direct command: {tool_name}")
-        print(f"[ROUTER] Arguments: {arguments}")
+        # Avoid printing window handles or internal authorization details if any.
+        safe_args = {
+            k: v
+            for k, v in arguments.items()
+            if k not in ("expected_create_time", "expected_thread_id", "expected_executable_path")
+        }
+        print(f"[ROUTER] Arguments: {safe_args}")
 
-        result = self.executor.execute(
-            name=tool_name,
-            arguments=arguments,
-        )
+        if authorization is not None:
+            result = self.executor.execute(
+                name=tool_name,
+                arguments=arguments,
+                authorization=authorization,
+                session_id=self.pending_actions.current_session_id,
+            )
+        else:
+            result = self.executor.execute(
+                name=tool_name,
+                arguments=arguments,
+            )
 
         self._log_tool_outcome(result)
         return result
@@ -253,24 +289,104 @@ class FridayAgent:
             arguments=arguments,
         )
 
-    def _maybe_create_pending_action(
+    def _create_close_confirmation(
         self,
         original_text: str,
         requested_app_name: str,
+        win_snap: dict,
+        ordinal_label: Optional[str] = None,
+    ) -> str:
+        app_display = win_snap.get("application") or requested_app_name
+        extra = {"ordinal_label": ordinal_label} if ordinal_label else {}
+        self.pending_actions.create(
+            tool_name="close_window",
+            arguments={
+                "app_name": app_display,
+                "hwnd": win_snap["hwnd"],
+                "expected_pid": win_snap["pid"],
+                "expected_create_time": win_snap.get("process_create_time", 0.0),
+                "expected_thread_id": win_snap.get("thread_id", 0),
+                "expected_process_name": win_snap.get("process_name", ""),
+                "expected_executable_path": win_snap.get("executable_path", ""),
+            },
+            original_request=original_text,
+            requested_app_name=requested_app_name,
+            suggested_app_name=app_display,
+            candidates=[app_display],
+            confirmation_type="close_window",
+            target_window=win_snap,
+            followup_arguments=extra,
+            ttl_seconds=self._CLOSE_TTL_SECONDS,
+        )
+        if ordinal_label:
+            return f"Should I close the {ordinal_label} {app_display} window?"
+        return f"Should I close {app_display}?"
+
+    def _maybe_create_pending_action(
+        self,
+        original_text: str,
+        tool_name: str,
+        arguments: dict,
         result: ToolResult,
-    ) -> None:
+    ) -> Optional[str]:
+        """Inspect tool result for pending confirmation/clarification needs; returns optional override text."""
         if not result.success or not isinstance(result.data, dict):
-            return
+            return None
 
-        status = result.data.get("status")
+        data = result.data
+        status = data.get("status")
+        requested_app_name = arguments.get("app_name", "")
+
+        if tool_name == "prepare_close_window":
+            if status == "confirmation_required" and isinstance(data.get("window"), dict):
+                return self._create_close_confirmation(
+                    original_text=original_text,
+                    requested_app_name=requested_app_name,
+                    win_snap=data["window"],
+                )
+            if status == "clarification_required" and data.get("windows"):
+                app_display = data.get("application") or requested_app_name
+                self.pending_actions.create(
+                    tool_name="prepare_close_window",
+                    arguments={"app_name": app_display},
+                    original_request=original_text,
+                    requested_app_name=requested_app_name,
+                    suggested_app_name=app_display,
+                    candidates=[app_display],
+                    confirmation_type="multiple_windows",
+                    window_candidates=data["windows"],
+                    followup_action="prepare_close_window",
+                )
+            return None
+
         if status != "clarification_required":
-            return
+            return None
 
-        alternatives = result.data.get("alternatives") or []
+        if data.get("windows"):
+            app_display = data.get("application") or data.get("name") or requested_app_name
+            followup_tool = "focus_window" if tool_name == "open_application" else tool_name
+            followup_args = {
+                k: v for k, v in arguments.items() if k != "new_window"
+            }
+            self.pending_actions.create(
+                tool_name=followup_tool,
+                arguments={"app_name": app_display},
+                original_request=original_text,
+                requested_app_name=requested_app_name,
+                suggested_app_name=app_display,
+                candidates=[app_display],
+                confirmation_type="multiple_windows",
+                window_candidates=data["windows"],
+                followup_action=followup_tool,
+                followup_arguments=followup_args,
+            )
+            return None
+
+        alternatives = data.get("alternatives") or []
         if not alternatives:
-            return
+            return None
 
-        identities = result.data.get("candidate_identities")
+        identities = data.get("candidate_identities")
         if not isinstance(identities, dict):
             identities = {}
 
@@ -288,6 +404,110 @@ class FridayAgent:
             ),
             candidate_identities=identities,
         )
+        return None
+
+    def _record_outcome_context(self, tool_name: str, result: ToolResult) -> None:
+        if not result.success or not isinstance(result.data, dict):
+            return
+        outcome = result.action_outcome or ""
+        app_name = (
+            result.data.get("application")
+            or result.data.get("name")
+        )
+        hwnd = result.data.get("hwnd")
+        if outcome in (
+            "launch_requested",
+            "focused",
+            "already_focused",
+            "minimized",
+            "maximized",
+            "restored",
+            "close_verified",
+            "close_requested",
+        ):
+            self.action_context.record(
+                tool_name,
+                outcome,
+                app_name=app_name,
+                hwnd=hwnd,
+            )
+
+    def _execute_confirmed_close(
+        self,
+        consumed: PendingAction,
+        start_time: float,
+    ) -> AgentResult:
+        win_snap = consumed.target_window or {}
+        app_display = win_snap.get("application") or consumed.requested_app_name
+
+        # Revalidate target window immediately before authorizing and closing.
+        if self.window_manager is not None and hasattr(self.window_manager, "prepare_close_window"):
+            check = self.window_manager.prepare_close_window(
+                app_display,
+                hwnd=win_snap.get("hwnd"),
+            )
+            if check.get("status") != "confirmation_required":
+                return AgentResult(
+                    response="That window is no longer available. Please issue a new close command if needed.",
+                    iterations=0,
+                    execution_time_s=perf_counter() - start_time,
+                )
+            fresh_win = check.get("window", {})
+            if (
+                fresh_win.get("pid") != win_snap.get("pid")
+                or fresh_win.get("process_name", "").casefold()
+                != win_snap.get("process_name", "").casefold()
+                or (
+                    win_snap.get("process_create_time", 0.0) > 0
+                    and fresh_win.get("process_create_time", 0.0) > 0
+                    and abs(
+                        fresh_win["process_create_time"]
+                        - win_snap["process_create_time"]
+                    )
+                    > 1e-3
+                )
+            ):
+                return AgentResult(
+                    response="That window identity changed, so I canceled the close request.",
+                    iterations=0,
+                    execution_time_s=perf_counter() - start_time,
+                )
+
+        issue_fn = getattr(self.executor.permissions, "issue_close_authorization", None)
+        if not callable(issue_fn):
+            return AgentResult(
+                response="Close authorization is unavailable.",
+                iterations=0,
+                execution_time_s=perf_counter() - start_time,
+            )
+
+        auth = issue_fn(
+            window_snapshot=win_snap,
+            session_id=self.pending_actions.current_session_id,
+            ttl_seconds=self._CLOSE_TTL_SECONDS,
+        )
+
+        print("[CONFIRMATION] Pending close action confirmed")
+        result = self._execute_direct_command(
+            tool_name="close_window",
+            arguments=dict(consumed.arguments),
+            authorization=auth,
+        )
+        print("[CONFIRMATION] Pending action consumed")
+
+        self._record_outcome_context("close_window", result)
+
+        if result.success and isinstance(result.data, dict):
+            ordinal_label = consumed.followup_arguments.get("ordinal_label")
+            if ordinal_label and "ordinal_label" not in result.data:
+                result.data["ordinal_label"] = ordinal_label
+
+        return AgentResult(
+            response=ResponseFormatter.format(result),
+            tool_results=[result],
+            iterations=0,
+            execution_time_s=perf_counter() - start_time,
+        )
 
     def _handle_pending_action(
         self,
@@ -295,16 +515,103 @@ class FridayAgent:
         pending: PendingAction,
         start_time: float,
     ) -> Optional[AgentResult]:
-        decision = self.pending_actions.classify_reply(text, pending)
+        active_hwnd = None
+        if pending.confirmation_type == "multiple_windows" and self.window_manager is not None:
+            try:
+                fg = self.window_manager.get_active_window()
+                if fg is not None:
+                    active_hwnd = fg.hwnd
+            except Exception:
+                pass
+
+        decision = self.pending_actions.classify_reply(
+            text,
+            pending,
+            active_hwnd=active_hwnd,
+        )
+
+        if decision.decision == "select_window" and decision.selected_window is not None:
+            selected_win = decision.selected_window
+            consumed = self.pending_actions.consume(pending.action_id)
+            if consumed is None:
+                return AgentResult(
+                    response="That pending selection is no longer active.",
+                    iterations=0,
+                    execution_time_s=perf_counter() - start_time,
+                )
+
+            ordinal_idx = None
+            for idx, cand in enumerate(consumed.window_candidates):
+                if cand.get("hwnd") == selected_win.get("hwnd"):
+                    ordinal_idx = idx
+                    break
+            ordinal_label = self._ORDINAL_LABELS.get(ordinal_idx)
+
+            app_display = selected_win.get("application") or consumed.requested_app_name
+
+            if consumed.followup_action == "prepare_close_window":
+                prep = self._execute_direct_command(
+                    tool_name="prepare_close_window",
+                    arguments={
+                        "app_name": app_display,
+                        "hwnd": selected_win["hwnd"],
+                    },
+                )
+                if (
+                    prep.success
+                    and isinstance(prep.data, dict)
+                    and prep.data.get("status") == "confirmation_required"
+                ):
+                    msg = self._create_close_confirmation(
+                        original_text=consumed.original_request,
+                        requested_app_name=app_display,
+                        win_snap=prep.data["window"],
+                        ordinal_label=ordinal_label,
+                    )
+                    return AgentResult(
+                        response=msg,
+                        tool_results=[prep],
+                        iterations=0,
+                        execution_time_s=perf_counter() - start_time,
+                    )
+                return AgentResult(
+                    response=ResponseFormatter.format(prep),
+                    tool_results=[prep],
+                    iterations=0,
+                    execution_time_s=perf_counter() - start_time,
+                )
+
+            target_tool = consumed.followup_action or consumed.tool_name
+            args = dict(consumed.followup_arguments)
+            args["app_name"] = app_display
+            args["hwnd"] = selected_win["hwnd"]
+
+            result = self._execute_direct_command(
+                tool_name=target_tool,
+                arguments=args,
+            )
+            self._record_outcome_context(target_tool, result)
+            return AgentResult(
+                response=ResponseFormatter.format(result),
+                tool_results=[result],
+                iterations=0,
+                execution_time_s=perf_counter() - start_time,
+            )
 
         if decision.decision in ("approve", "select_candidate"):
-            selected = decision.selected_app
             consumed = self.pending_actions.consume(pending.action_id)
-            if (
-                consumed is None
-                or not selected
-                or consumed.tool_name != "open_application"
-            ):
+            if consumed is None:
+                return AgentResult(
+                    response="That pending action is no longer active.",
+                    iterations=0,
+                    execution_time_s=perf_counter() - start_time,
+                )
+
+            if consumed.confirmation_type == "close_window":
+                return self._execute_confirmed_close(consumed, start_time)
+
+            selected = decision.selected_app
+            if not selected or consumed.tool_name != "open_application":
                 return AgentResult(
                     response="That pending action is no longer active.",
                     iterations=0,
@@ -348,11 +655,7 @@ class FridayAgent:
             )
             print("[CONFIRMATION] Pending action consumed")
 
-            if consumed.tool_name == "open_application":
-                self.action_context.record(
-                    "open_application",
-                    result.action_outcome or "unknown",
-                )
+            self._record_outcome_context("open_application", result)
 
             response = ResponseFormatter.format(result)
             return AgentResult(
@@ -363,6 +666,20 @@ class FridayAgent:
             )
 
         if decision.decision == "clarify_candidate":
+            if pending.confirmation_type == "multiple_windows":
+                app_name = pending.suggested_app_name or pending.requested_app_name
+                count = len(pending.window_candidates)
+                verb = (
+                    "close"
+                    if pending.followup_action == "prepare_close_window"
+                    else "choose"
+                )
+                return AgentResult(
+                    response=f"There are {count} {app_name} windows. Which one should I {verb}?",
+                    iterations=0,
+                    execution_time_s=perf_counter() - start_time,
+                )
+
             choices = ", ".join(pending.candidates[:3])
             return AgentResult(
                 response=f"Which application did you mean: {choices}?",
@@ -371,31 +688,53 @@ class FridayAgent:
             )
 
         if decision.decision == "reject":
+            is_close = pending.confirmation_type == "close_window"
             self.pending_actions.reject()
             print("[CONFIRMATION] Pending action canceled")
             return AgentResult(
-                response="Understood. I won't open it.",
+                response=(
+                    "Understood. I'll leave it open."
+                    if is_close
+                    else "Understood. I won't open it."
+                ),
                 iterations=0,
                 execution_time_s=perf_counter() - start_time,
             )
 
-        # Reply was neither confirmation nor explicit rejection.
-        # Check whether it is a replacement direct command (e.g. "Open Chrome instead.").
         routed = self.command_router.route(text)
         if routed is not None:
             self.pending_actions.clear()
             print("[CONFIRMATION] Pending action replaced by new command")
             return None
 
-        # Clear pending action so hesitant/unrelated text cannot leave it armed unexpectedly.
+        is_close = pending.confirmation_type == "close_window"
         self.pending_actions.clear()
         if decision.reason == "contradictory_or_conditional":
             return AgentResult(
-                response="Understood. I won't open it.",
+                response=(
+                    "Understood. I'll leave it open."
+                    if is_close
+                    else "Understood. I won't open it."
+                ),
                 iterations=0,
                 execution_time_s=perf_counter() - start_time,
             )
 
+        return None
+
+    def _resolve_contextual_target(self, target_ref: str) -> Optional[str]:
+        if target_ref == "foreground" and self.window_manager is not None:
+            fg_name = getattr(
+                self.window_manager,
+                "get_foreground_application_name",
+                None,
+            )
+            if callable(fg_name):
+                resolved = fg_name()
+                if isinstance(resolved, str) and resolved:
+                    return resolved
+        if target_ref == "last_controlled":
+            return self.action_context.get_last_controlled_app()
         return None
 
     def _handle_contextual_app_request(
@@ -501,6 +840,11 @@ class FridayAgent:
         if not text:
             return AgentResult(response="")
 
+        if self.window_manager is not None:
+            capture = getattr(self.window_manager, "capture_foreground_context", None)
+            if callable(capture):
+                capture()
+
         # ==========================================
         # STAGE 0: PENDING ACTION CONFIRMATIONS
         # ==========================================
@@ -514,6 +858,12 @@ class FridayAgent:
             )
             if pending_result is not None:
                 return pending_result
+        elif self.pending_actions.consume_expired_close_notice(text):
+            return AgentResult(
+                response="That confirmation has expired.",
+                iterations=0,
+                execution_time_s=perf_counter() - start_time,
+            )
 
         # ==========================================
         # STAGE 1: DETERMINISTIC COMMAND ROUTING
@@ -540,28 +890,53 @@ class FridayAgent:
                     execution_time_s=perf_counter() - start_time,
                 )
 
+            arguments = dict(routed_command.arguments)
+            if preprocessed is not None and preprocessed.target_ref is not None:
+                resolved_app = self._resolve_contextual_target(
+                    preprocessed.target_ref
+                )
+                if not resolved_app:
+                    return AgentResult(
+                        response="Which application window did you mean?",
+                        tool_results=[],
+                        iterations=0,
+                        execution_time_s=perf_counter() - start_time,
+                    )
+                arguments["app_name"] = resolved_app
+
             result = self._execute_direct_command(
                 tool_name=routed_command.tool_name,
-                arguments=routed_command.arguments,
+                arguments=arguments,
             )
 
-            if routed_command.tool_name == "open_application":
-                self._maybe_create_pending_action(
-                    original_text=text,
-                    requested_app_name=routed_command.arguments.get("app_name", ""),
-                    result=result,
-                )
-                if result.action_outcome == "launch_requested":
-                    self.action_context.record(
-                        "open_application",
-                        result.action_outcome,
-                    )
+            override_response = self._maybe_create_pending_action(
+                original_text=text,
+                tool_name=routed_command.tool_name,
+                arguments=arguments,
+                result=result,
+            )
+            self._record_outcome_context(routed_command.tool_name, result)
 
-            response = ResponseFormatter.format(result)
+            response = (
+                override_response
+                if override_response is not None
+                else ResponseFormatter.format(result)
+            )
 
             return AgentResult(
                 response=response,
                 tool_results=[result],
+                iterations=0,
+                execution_time_s=perf_counter() - start_time,
+            )
+
+        # ==========================================
+        # STAGE 1.25: COMPOUND COMMAND GUARD
+        # ==========================================
+
+        if self.command_router.preprocessor.is_compound_desktop_command(text):
+            return AgentResult(
+                response="Please provide one command at a time.",
                 iterations=0,
                 execution_time_s=perf_counter() - start_time,
             )
