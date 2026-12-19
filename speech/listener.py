@@ -1,6 +1,7 @@
 from collections import deque
 import math
 from time import perf_counter
+from typing import Optional
 
 import numpy as np
 
@@ -14,7 +15,7 @@ class SpeechListener:
         self,
         detector: VoiceActivityDetector,
         silence_ms=800,
-        pre_roll_ms=256,
+        pre_roll_ms=320,
         min_speech_ms=160,
         max_speech_seconds=20
     ):
@@ -43,7 +44,11 @@ class SpeechListener:
         )
         self.last_endpoint_delay_s = 0.0
 
-    def listen(self, engine: AudioStream) -> np.ndarray:
+    def listen(
+        self,
+        engine: AudioStream,
+        initial_pre_roll: Optional[list[np.ndarray]] = None,
+    ) -> np.ndarray:
 
         if (
             engine.sample_rate != self.detector.SAMPLE_RATE
@@ -55,6 +60,9 @@ class SpeechListener:
         self.detector.reset()
 
         pre_roll = deque(maxlen=self.pre_roll_limit)
+        if initial_pre_roll:
+            for block in initial_pre_roll[-self.pre_roll_limit:]:
+                pre_roll.append(block)
 
         speech_frames = []
 

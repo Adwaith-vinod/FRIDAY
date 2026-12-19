@@ -11,6 +11,18 @@ LOGS_DIR = BASE_DIR / "logs"
 EXPORTS_DIR = BASE_DIR / "exports"
 VOICE_PROFILES_DIR = BASE_DIR / "voice_profiles"
 
+# Default local project directories recognized by FRIDAY file discovery.
+DEFAULT_PROJECT_ROOTS = (
+    BASE_DIR,
+    BASE_DIR.parent,
+)
+
+# Optional verbose real-time interruption diagnostics ("1" enables throttled [MUTE-DIAG] logs).
+MUTE_DIAGNOSTICS_ENABLED = (
+    os.environ.get("FRIDAY_MUTE_DIAGNOSTICS", "0").strip().lower()
+    in ("1", "true", "yes", "on")
+)
+
 
 def initialize_directories():
 

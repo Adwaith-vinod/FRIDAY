@@ -11,6 +11,16 @@ class ConversationMemory:
         r"(?:desktop(?: application)? control (?:is not|isn't) available|"
         r"i (?:can't|cannot) open applications|"
         r"opening applications (?:is not|isn't) available|"
+        r"(?:don't|do not) have the capability to mute|"
+        r"i (?:can't|cannot) mute myself|"
+        r"local file (?:access|modification)(?: and modification)? (?:is not|isn't|are not|aren't) available|"
+        r"file deletion (?:is not|isn't) available|"
+        r"i (?:can't|cannot) create folders inside|"
+        r"i (?:can't|cannot) open (?:that |the )?folder|"
+        r"i (?:can't|cannot) access (?:or navigate )?drives|"
+        r"you(?:'re| are) (?:now )?(?:back )?in [a-z0-9 ]+|"
+        r"switching (?:back |over )?to [a-z0-9 ]+\.?\s*done|"
+        r"\b[a-z0-9 ]+\s+is (?:currently |already |now )?(?:active|open|running|minimized|maximized|in focus|in the foreground)|"
         r"couldn't find (?:an application|that application|[\w\s\"']+) in the (?:system )?catalogue)",
         re.IGNORECASE,
     )
@@ -54,6 +64,23 @@ class ConversationMemory:
             return
 
         self._turns.append((user_text, assistant_text))
+        self._trim_history()
+
+    def add_interrupted_turn(
+        self,
+        user_text: str,
+        heard_text: str,
+    ):
+        """Store only the portion reasonably delivered before user interruption (never unsaid text or 'Mute')."""
+        user_text = user_text.strip()
+        heard = (heard_text or "").strip()
+        if not user_text:
+            return
+        if self.is_contaminated_response(heard):
+            return
+
+        assistant_entry = f"{heard} [interrupted]" if heard else "[interrupted]"
+        self._turns.append((user_text, assistant_entry))
         self._trim_history()
 
     def _trim_history(self):

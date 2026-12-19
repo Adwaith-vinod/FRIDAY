@@ -88,6 +88,11 @@ class SpeechSynthesizer:
             ) as stream:
                 while True:
                     if stop_event is not None and stop_event.is_set():
+                        if hasattr(stream, "abort"):
+                            try:
+                                stream.abort()
+                            except Exception:
+                                pass
                         break
 
                     try:
@@ -98,13 +103,21 @@ class SpeechSynthesizer:
                     if audio is None:
                         break
 
+                    if stop_event is not None and stop_event.is_set():
+                        if hasattr(stream, "abort"):
+                            try:
+                                stream.abort()
+                            except Exception:
+                                pass
+                        break
+
                     stream.write(audio)
         except Exception as error:
             errors.append(error)
             if stop_event is not None:
                 stop_event.set()
 
-    def speak(self, text: str):
+    def speak(self, text: str, stop_event: Optional[Event] = None):
         """Synthesize and play text smoothly using sentence chunking and one stream."""
         text = text.strip()
         if not text:
@@ -120,14 +133,14 @@ class SpeechSynthesizer:
         if not speech_chunks:
             return
 
-        self.speak_chunks(speech_chunks)
+        self.speak_chunks(speech_chunks, stop_event=stop_event)
 
-    def speak_chunks(self, chunks: Iterable[str]):
+    def speak_chunks(self, chunks: Iterable[str], stop_event: Optional[Event] = None):
         """Synthesize and play an iterable of text chunks over one continuous stream."""
         start_time = perf_counter()
         audio_queue: Queue = Queue(maxsize=12)
         errors: list = []
-        stop_event = Event()
+        stop_event = stop_event or Event()
 
         playback_thread = Thread(
             target=self._playback_worker,

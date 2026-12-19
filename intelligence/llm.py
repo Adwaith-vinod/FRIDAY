@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from threading import Event
 from time import perf_counter
 from typing import Iterator, Optional
 
@@ -6,6 +7,7 @@ from ollama import Client
 
 from intelligence.prompts import SYSTEM_PROMPT
 from intelligence.conversation import ConversationMemory
+from intelligence.context_manager import ContextBudgetManager
 
 
 @dataclass
@@ -241,7 +243,12 @@ class LocalLLM:
             "content": text,
         })
 
-        return messages
+        return ContextBudgetManager.budget_messages(
+            messages,
+            schemas=[],
+            num_ctx=int(self.DEFAULT_OPTIONS.get("num_ctx", 4096)),
+            num_predict=int(self.DEFAULT_OPTIONS.get("num_predict", 256)),
+        )
 
     def warmup(self) -> float:
         """Preload the LLM without conversation history."""
@@ -252,7 +259,7 @@ class LocalLLM:
 
         options["num_predict"] = 1
 
-        self.client.chat(
+        response = self.client.chat(
             model=self.model,
             messages=self._build_messages(
                 "Ready.",
@@ -263,7 +270,21 @@ class LocalLLM:
             keep_alive=self.keep_alive,
         )
 
-        return perf_counter() - start_time
+        total_s = perf_counter() - start_time
+        load_ns = getattr(response, "load_duration", None)
+        pe_ns = getattr(response, "prompt_eval_duration", None)
+        ev_ns = getattr(response, "eval_duration", None)
+        if any(isinstance(v, (int, float)) for v in (load_ns, pe_ns, ev_ns)):
+            load_s = (load_ns or 0) / 1e9
+            pe_s = (pe_ns or 0) / 1e9
+            ev_s = (ev_ns or 0) / 1e9
+            print(
+                f"[PERFORMANCE] LLM warm-up breakdown | "
+                f"load={load_s:.2f}s | prompt_eval={pe_s:.2f}s | "
+                f"eval={ev_s:.2f}s | total={total_s:.2f}s"
+            )
+
+        return total_s
 
     def generate(self, text: str) -> str:
 
@@ -309,12 +330,16 @@ class LocalLLM:
         self,
         text: str,
         metrics: Optional[LLMStreamMetrics] = None,
+        cancel_event: Optional[Event] = None,
     ) -> Iterator[str]:
         """Stream response text incrementally from Ollama."""
 
         text = text.strip()
 
         if not text:
+            return
+
+        if cancel_event is not None and cancel_event.is_set():
             return
 
         messages = self._build_messages(text)
@@ -336,6 +361,9 @@ class LocalLLM:
         try:
 
             for chunk in stream:
+
+                if cancel_event is not None and cancel_event.is_set():
+                    break
 
                 message = getattr(
                     chunk,

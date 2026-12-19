@@ -2,7 +2,11 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Any, Optional
 
-from tools.permissions import ConfirmationAuthorization, PermissionManager
+from tools.permissions import (
+    ConfirmationAuthorization,
+    FileConfirmationAuthorization,
+    PermissionManager,
+)
 from tools.registry import ToolRegistry
 
 
@@ -81,7 +85,7 @@ class ToolExecutor:
         self,
         name: str,
         arguments: dict | None = None,
-        authorization: Optional[ConfirmationAuthorization] = None,
+        authorization: Optional[ConfirmationAuthorization | FileConfirmationAuthorization] = None,
         session_id: Optional[str] = None,
     ) -> ToolResult:
         start_time = perf_counter()

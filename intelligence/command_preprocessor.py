@@ -37,9 +37,11 @@ class CommandPreprocessor:
 
     _COMPOUND_DESKTOP_COMMAND_RE = re.compile(
         r"\b(?:open|launch|start|close|exit|quit|minimize|minimise|"
-        r"maximize|maximise|restore|focus|switch\s+to|bring)\b.+\b(?:and|then)\b.+\b"
+        r"maximize|maximise|restore|focus|switch\s+to|bring|"
+        r"find|search|create|make|copy|move|rename|delete|remove|trash|recycle)\b.+\b(?:and|then)\b.+\b"
         r"(?:open|launch|start|close|exit|quit|minimize|minimise|"
-        r"maximize|maximise|restore|focus|switch\s+to|bring|[a-z]+)\b",
+        r"maximize|maximise|restore|focus|switch\s+to|bring|"
+        r"find|search|create|make|copy|move|rename|delete|remove|trash|recycle|[a-z]+)\b",
         re.IGNORECASE,
     )
 
@@ -168,7 +170,7 @@ class CommandPreprocessor:
         (
             "focus_window",
             re.compile(
-                r"^bring[\s,;]+(?P<target>.+?)\s+(?:to\s+(?:the\s+)?front|forward|back)$",
+                r"^bring[\s,;]+(?P<target>.+?)\s+(?:to\s+(?:the\s+)?front|forward|back|up)$",
                 re.IGNORECASE,
             ),
             {},
@@ -176,7 +178,19 @@ class CommandPreprocessor:
         (
             "focus_window",
             re.compile(
-                r"^(?:switch\s+to|focus\s+on|focus|go\s+to)(?:[\s,;:\-]+(?P<target>.+)|(?P<joined>[A-Za-z0-9].+))$",
+                r"^(?:bring\s+up|show\s+me)(?:[\s,;:\-]+(?P<target>.+))$",
+                re.IGNORECASE,
+            ),
+            {},
+        ),
+        (
+            "focus_window",
+            re.compile(
+                r"^(?:(?:switch\s+(?:back|over)\s+to|switch[\s,;]+back\s+to|switch\s+to|"
+                r"go\s+back\s+to|go\s+to|return\s+to|change\s+to|"
+                r"take\s+me\s+(?:back\s+)?to|get\s+me\s+(?:back\s+)?to|"
+                r"focus\s+on|focus))"
+                r"(?:[\s,;:\-]+(?P<target>.+)|(?P<joined>[A-Za-z0-9].+))$",
                 re.IGNORECASE,
             ),
             {},
@@ -272,7 +286,7 @@ class CommandPreprocessor:
             return None
 
         prefix = match.group("prefix").strip().casefold()
-        if prefix in {"friday", "hey friday", "please", "okay", "ok", "now", "well"}:
+        if prefix in {"friday", "hey friday", "please", "okay", "ok", "now", "well", "no", "sorry", "actually", "oops"}:
             return None
 
         if self._EXPLICIT_NEGATION_OR_QUESTION_RE.search(prefix):
@@ -286,11 +300,51 @@ class CommandPreprocessor:
             ambiguity_reason="Multiple possible application targets or leading context.",
         )
 
+    def _strip_self_correction(self, text: str) -> str:
+        """Strip safe leading conversational self-corrections when followed by an explicit command."""
+        candidate = self._strip_outer_punctuation(text)
+        if not candidate:
+            return candidate
+
+        # Handle "No, I am not back in Chrome, switch back to Chrome"
+        m_not_in = re.match(
+            r"^no[\s,;]+i\s+(?:am|'m)\s+not\s+(?:back\s+)?in\s+[^,;]+[,;]+\s*(?P<rest>.+)$",
+            candidate,
+            re.IGNORECASE,
+        )
+        if m_not_in:
+            rest = m_not_in.group("rest").strip(" ,;:")
+            if not self._EXPLICIT_NEGATION_OR_QUESTION_RE.search(rest) and not re.search(r"\bjust\s+explain\b", rest, re.IGNORECASE):
+                return rest
+
+        # Handle "No, switch to Chrome", "No, I meant minimize Chrome", "Actually, open Brave"
+        m_lead = re.match(
+            r"^(?:no|sorry|actually|oops)[\s,;]+(?:(?:i\s+meant|i\s+want\s+(?:you\s+)?to|please)[\s,;]+)?(?P<rest>.+)$",
+            candidate,
+            re.IGNORECASE,
+        )
+        if m_lead:
+            rest = m_lead.group("rest").strip(" ,;:")
+            if (
+                rest
+                and not self._EXPLICIT_NEGATION_OR_QUESTION_RE.search(rest)
+                and not re.search(r"\bjust\s+explain\b", rest, re.IGNORECASE)
+                and re.match(
+                    r"^(?:open|launch|start|close|exit|quit|minimize|minimise|maximize|maximise|"
+                    r"restore|focus|switch|go|return|bring|change|take\s+me|get\s+me|show\s+me)\b",
+                    rest,
+                    re.IGNORECASE,
+                )
+            ):
+                return rest
+
+        return candidate
+
     def _strip_polite_wrappers(self, text: str) -> str:
-        result = self._strip_outer_punctuation(text)
+        result = self._strip_self_correction(text)
         for _ in range(2):
             m = re.match(
-                r"^(?:(?:can|could|would|will)\s+you[\s,;]*|please[\s,;]+)(?P<rest>.+)$",
+                r"^(?:(?:can|could|would|will)\s+you[\s,;]*|i\s+want\s+(?:you\s+)?to[\s,;]*|please[\s,;]+)(?P<rest>.+)$",
                 result,
                 re.IGNORECASE,
             )
@@ -334,6 +388,11 @@ class CommandPreprocessor:
                 return None, "last_controlled", False
 
         if cleaned in self._NON_APP_PHRASES or cleaned.startswith("source "):
+            return None, None, False
+
+        if re.match(r"^(?:(?:the|my|a)\s+)?(?:folder|directory|document|the\s+file)\b", cleaned) or (
+            cleaned.startswith("file ") and cleaned != "file explorer"
+        ) or cleaned.endswith((" folder", " directory", " file", " pdf")):
             return None, None, False
 
         if self._UNSAFE_TARGET_CONNECTOR_RE.search(cleaned):
@@ -484,6 +543,81 @@ class CommandPreprocessor:
             app_name=app_name,
             arguments={"app_name": app_name},
         )
+
+    _CLOSE_PHONETIC_LOOKALIKES = frozenset({
+        "prose", "vos", "cloz", "clows", "cloes", "clothes", "blows", "glows", "flows",
+    })
+
+    def detect_app_only_utterance(self, text: str) -> Optional[list[str]]:
+        """Detect utterances consisting strictly of 2+ known app names (e.g. 'Chrome, Notepad')."""
+        if not text or not text.strip():
+            return None
+        cleaned = self._strip_outer_punctuation(self._clean_unicode_and_spaces(text)).casefold()
+        if not cleaned or "?" in text:
+            return None
+        parts = [
+            p.strip(" ,;:")
+            for p in re.split(r"(?:\s*,\s*|\s+and\s+)", cleaned, flags=re.IGNORECASE)
+            if p.strip(" ,;:")
+        ]
+        if len(parts) < 2:
+            return None
+        targets = self._known_target_keys()
+        resolved: list[str] = []
+        for part in parts:
+            key = self._canonical_key(part)
+            if not key or key not in targets:
+                return None
+            resolved.append(targets[key])
+        return resolved
+
+    def detect_ambiguous_asr_app_command(self, text: str) -> Optional[dict[str, str]]:
+        """Conservatively detect likely misrecognized app commands without auto-executing."""
+        if not text or not text.strip():
+            return None
+        cleaned = self._strip_outer_punctuation(self._clean_unicode_and_spaces(text)).casefold()
+        if not cleaned or "?" in text:
+            return None
+
+        # Example: "It's back to Chrome" / "Its back to Chrome"
+        m_garbled_switch = re.fullmatch(r"(?:it's|its)\s+back\s+to\s+(?P<app>.+)", cleaned, re.IGNORECASE)
+        if m_garbled_switch:
+            raw_app = m_garbled_switch.group("app").strip()
+            key = self._canonical_key(raw_app)
+            targets = self._known_target_keys()
+            if key in targets:
+                return {
+                    "app_name": targets[key],
+                    "possible_verb": "switch",
+                    "kind": "garbled_switch",
+                }
+
+        # Example: "Prose, Chrome" / "Vos, Chrome" (close phonetic lookalikes for "close")
+        m_phonetic = re.fullmatch(r"(?P<word>[a-z]+)[\s,;]+(?P<app>.+)", cleaned, re.IGNORECASE)
+        if m_phonetic:
+            first_word = m_phonetic.group("word").casefold()
+            if first_word in self._CLOSE_PHONETIC_LOOKALIKES:
+                raw_app = m_phonetic.group("app").strip()
+                key = self._canonical_key(raw_app)
+                targets = self._known_target_keys()
+                if key in targets:
+                    return {
+                        "app_name": targets[key],
+                        "possible_verb": "close",
+                        "kind": "phonetic_ambiguity",
+                    }
+
+        return None
+
+    @staticmethod
+    def suggest_safe_correction(text: str) -> Optional[str]:
+        """Conservatively suggest a likely command when ASR produces a close phonetic error without executing."""
+        cf = re.sub(r"[^a-z0-9\s]", "", text.casefold()).strip()
+        if cf in ("pop and downloads", "pop in downloads", "open download"):
+            return "Open Downloads"
+        if cf in ("pop and documents", "pop in documents"):
+            return "Open Documents"
+        return None
 
     def extract_standalone_app_candidate(self, text: str) -> Optional[str]:
         """Return a standalone app candidate only when text is not a sentence/question."""

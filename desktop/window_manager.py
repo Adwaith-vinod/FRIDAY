@@ -1,4 +1,5 @@
 import os
+from collections import deque
 from dataclasses import dataclass
 from time import monotonic, sleep
 from typing import Optional
@@ -68,6 +69,30 @@ class WindowManager:
         self._own_pid = os.getpid()
         self._last_foreground_window: Optional[WindowInfo] = None
         self._previous_window: Optional[WindowInfo] = None
+        self._foreground_history: deque[tuple[WindowInfo, float]] = deque(maxlen=6)
+        self.history_ttl_seconds: float = 180.0
+
+    def reset_window_history(self) -> None:
+        """Clear session-scoped foreground window history on standby or session reset."""
+        self._last_foreground_window = None
+        self._previous_window = None
+        self._foreground_history.clear()
+
+    def _record_verified_foreground(self, window: WindowInfo) -> None:
+        if not self._is_navigable_window(window):
+            return
+        now = monotonic()
+        if (
+            self._last_foreground_window is not None
+            and (
+                self._last_foreground_window.hwnd != window.hwnd
+                or self._last_foreground_window.pid != window.pid
+            )
+            and self._validate_window(self._last_foreground_window)
+        ):
+            self._previous_window = self._last_foreground_window
+            self._foreground_history.append((self._last_foreground_window, now))
+        self._last_foreground_window = window
 
     # ==================================================
     # APPLICATION NAME RESOLUTION
@@ -207,17 +232,7 @@ class WindowManager:
         if not self._is_navigable_window(active):
             return self._last_foreground_window
 
-        if (
-            self._last_foreground_window is not None
-            and (
-                self._last_foreground_window.hwnd != active.hwnd
-                or self._last_foreground_window.pid != active.pid
-            )
-            and self._validate_window(self._last_foreground_window)
-        ):
-            self._previous_window = self._last_foreground_window
-
-        self._last_foreground_window = active
+        self._record_verified_foreground(active)
         return active
 
     def get_foreground_application_name(self) -> Optional[str]:
@@ -622,6 +637,7 @@ class WindowManager:
 
             if self._is_navigable_window(current_fg):
                 self._previous_window = current_fg
+                self._foreground_history.append((current_fg, monotonic()))
 
             try:
                 win32gui.SetForegroundWindow(window.hwnd)
@@ -831,17 +847,31 @@ class WindowManager:
         }
 
     def switch_previous_window(self) -> dict:
-        """Switch back to the previously active non-FRIDAY application window."""
-        target = self._previous_window
-        if target is None:
-            return {
-                "status": "previous_window_unavailable",
-            }
+        """Switch back to the most recent valid, non-expired non-FRIDAY application window."""
+        now = monotonic()
+        try:
+            current_fg = self.get_active_window()
+        except Exception:
+            current_fg = None
 
-        if not self._validate_window(target):
-            self._previous_window = None
-            return {
-                "status": "previous_window_unavailable",
-            }
+        candidates: list[WindowInfo] = []
+        if self._previous_window is not None:
+            candidates.append(self._previous_window)
+        for win, ts in reversed(self._foreground_history):
+            if (now - ts) <= self.history_ttl_seconds:
+                if not any(c.hwnd == win.hwnd and c.pid == win.pid for c in candidates):
+                    candidates.append(win)
 
-        return self._activate_validated_window(target)
+        for target in candidates:
+            if current_fg is not None and target.hwnd == current_fg.hwnd and target.pid == current_fg.pid:
+                continue
+            if not self._validate_window(target):
+                if self._previous_window is not None and target.hwnd == self._previous_window.hwnd:
+                    self._previous_window = None
+                continue
+            return self._activate_validated_window(target)
+
+        self._previous_window = None
+        return {
+            "status": "previous_window_unavailable",
+        }

@@ -11,9 +11,13 @@ from desktop.app_manager import ApplicationManager
 from desktop.process_manager import ProcessManager
 
 from desktop.window_manager import WindowManager
+from desktop.file_discovery import FileLocationDiscovery
+from desktop.file_search import FileSearchEngine
+from desktop.file_manager import FileManager
 
 from tools.process_tools import register_process_tools
 from tools.window_tools import register_window_tools
+from tools.file_tools import register_file_tools
 
 from tools.application_tools import (
     register_application_tools,
@@ -28,12 +32,15 @@ torch.set_num_threads(6)
 torch.set_num_interop_threads(1)
 
 
+from threading import Event, Thread
 from time import perf_counter
 
+from audio.audio_coordinator import FullDuplexAudioCoordinator
 from audio.stream import AudioStream
 
+from core.cancellation import CancellationToken
 from core.personality import Personality
-from core.session import ConversationSession
+from core.session import ConversationSession, ExecutionState
 
 from intelligence.llm import LocalLLM
 from intelligence.conversation import ConversationMemory
@@ -53,6 +60,10 @@ from speech.wake_word import WakeWordDetector
 
 from speech.acoustic_wake_word import (
     AcousticWakeWordDetector,
+)
+from speech.interruption_detector import (
+    InterruptionDetector,
+    PlaybackEchoMonitor,
 )
 
 from tools.registry import ToolRegistry
@@ -163,6 +174,19 @@ def main():
         registry=registry,
         manager=window_manager,
     )
+
+    file_discovery = FileLocationDiscovery()
+    file_search = FileSearchEngine(discovery=file_discovery)
+    file_manager = FileManager(
+        discovery=file_discovery,
+        search_engine=file_search,
+        app_discovery=app_discovery,
+        app_matcher=app_matcher,
+    )
+    register_file_tools(
+        registry=registry,
+        manager=file_manager,
+    )
     # Permission management
 
     permissions = PermissionManager()
@@ -188,6 +212,7 @@ def main():
         max_tool_calls=6,
         command_router=command_router,
         window_manager=window_manager,
+        file_manager=file_manager,
     )
 
     print(
@@ -232,13 +257,30 @@ def main():
         queue_size=64,
     )
 
-    # Audio stream for speech recognition
+    # Audio stream for speech recognition & full-duplex interruption monitoring
 
     speech_engine = AudioStream(
         sample_rate=16000,
         channels=1,
         block_size=512,
         queue_size=160,
+    )
+
+    audio_coordinator = FullDuplexAudioCoordinator(
+        stream=speech_engine,
+    )
+
+    echo_monitor = PlaybackEchoMonitor(
+        playback_sample_rate=speaker.SAMPLE_RATE,
+        mic_sample_rate=16000,
+    )
+
+    mute_model_candidate = MODELS_DIR / "wakeword" / "mute.onnx"
+    interruption_detector = InterruptionDetector(
+        vad=detector,
+        keyword_transcriber=recognizer.transcribe_keyword,
+        echo_monitor=echo_monitor,
+        mute_model_path=mute_model_candidate if mute_model_candidate.is_file() else None,
     )
 
     # Warm up the speech synthesis model
@@ -292,6 +334,8 @@ def main():
 
             if not session.is_active:
 
+                audio_coordinator.stop()
+
                 with wake_engine:
 
                     score = (
@@ -322,79 +366,65 @@ def main():
             # ACTIVE LISTENING MODE
             # -----------------------------------------
 
-            print("[LISTENING]")
+            followup = audio_coordinator.pop_pending_followup_text()
+            if followup:
+                command = followup
+                print(f"YOU: {command}")
+            else:
+                session.set_execution_state(ExecutionState.LISTENING)
+                print("[LISTENING]")
 
-            try:
-
-                with speech_engine:
-
+                try:
+                    audio_coordinator.ensure_started()
                     audio = listener.listen(
-                        speech_engine
+                        speech_engine,
+                        initial_pre_roll=audio_coordinator.drain_pre_roll(),
                     )
+                except RuntimeError as error:
+                    print(f"[LISTENER] {error}")
+                    continue
 
-            except RuntimeError as error:
+                # -------------------------------------
+                # SPEECH RECOGNITION
+                # -------------------------------------
 
-                print(
-                    f"[LISTENER] {error}"
+                transcription_start = perf_counter()
+                text = recognizer.transcribe(audio)
+                transcription_time = perf_counter() - transcription_start
+
+                print(f"[PERFORMANCE] Whisper: {transcription_time:.2f}s")
+
+                endpoint_delay = getattr(
+                    listener,
+                    "last_endpoint_delay_s",
+                    None,
                 )
+                if endpoint_delay is not None:
+                    print(f"[PERFORMANCE] VAD endpoint: {endpoint_delay:.2f}s")
 
-                continue
+                if not text.strip():
+                    continue
 
-            # -----------------------------------------
-            # SPEECH RECOGNITION
-            # -----------------------------------------
+                command = text_wake_detector.extract_command(text)
+                if not command.strip():
+                    continue
 
-            transcription_start = perf_counter()
+                mute_parsed = InterruptionDetector.parse_mute_command(command)
+                if mute_parsed is not None:
+                    _, mute_followup = mute_parsed
+                    if not mute_followup:
+                        continue
+                    command = mute_followup
 
-            text = recognizer.transcribe(audio)
-
-            transcription_time = (
-                perf_counter()
-                - transcription_start
-            )
-
-            print(
-                f"[PERFORMANCE] Whisper: "
-                f"{transcription_time:.2f}s"
-            )
-
-            endpoint_delay = getattr(
-                listener,
-                "last_endpoint_delay_s",
-                None,
-            )
-
-            if endpoint_delay is not None:
-
-                print(
-                    f"[PERFORMANCE] VAD endpoint: "
-                    f"{endpoint_delay:.2f}s"
-                )
-
-            if not text.strip():
-
-                continue
-
-            # Remove an optional wake word from
-            # commands spoken during an active session.
-
-            command = (
-                text_wake_detector.extract_command(
-                    text
-                )
-            )
-
-            if not command.strip():
-
-                continue
-
-            print(f"YOU: {command}")
+                print(f"YOU: {command}")
 
             # -----------------------------------------
             # SESSION DEACTIVATION
             # -----------------------------------------
 
             if session.should_deactivate(command):
+
+                audio_coordinator.stop()
 
                 session.deactivate()
 
@@ -416,9 +446,10 @@ def main():
                 continue
 
             # -----------------------------------------
-            # AGENTIC REASONING
+            # AGENTIC REASONING (FULL-DUPLEX MONITORED)
             # -----------------------------------------
 
+            session.set_execution_state(ExecutionState.PROCESSING)
             print("[THINKING]")
 
             printed_header = False
@@ -443,21 +474,75 @@ def main():
                     flush=True,
                 )
 
+            cancel_token = CancellationToken()
+            stop_monitor = Event()
+            echo_monitor.clear()
+            audio_coordinator.ensure_started()
+            audio_coordinator.clear_stale_audio()
+
+            detected_info = {}
+
+            def _on_mute(res):
+                session.handle_interruption()
+                detected_info["result"] = res
+
+            monitor_thread = Thread(
+                target=interruption_detector.monitor_coordinator,
+                args=(audio_coordinator, cancel_token, stop_monitor, _on_mute),
+                name="friday-mute-monitor",
+                daemon=True,
+            )
+            monitor_thread.start()
+
             try:
 
                 response, metrics = (
                     response_pipeline.run(
                         command,
                         on_text_delta=handle_text_delta,
+                        cancel_token=cancel_token,
+                        on_playback_chunk=echo_monitor.record_playback,
+                        on_speaking_started=lambda: session.set_execution_state(ExecutionState.SPEAKING),
                     )
                 )
+
+                stop_monitor.set()
+                monitor_thread.join(timeout=0.5)
+                echo_monitor.clear()
 
                 if printed_header:
 
                     print()
 
+                if metrics.interrupted:
+                    from time import sleep
+
+                    # Brief acoustic decay so residual aborted speaker tail does not enter LISTENING.
+                    sleep(0.05)
+                    audio_coordinator.clear_stale_audio()
+                    session.handle_interruption()
+                    agent.on_interrupted()
+                    memory.add_interrupted_turn(
+                        user_text=command,
+                        heard_text=metrics.spoken_text,
+                    )
+                    det_res = detected_info.get("result")
+                    det_ms = f"{det_res.detection_ms:.1f}ms" if det_res else "n/a"
+                    stop_ms = (
+                        f"{metrics.cancel_to_playback_stop_ms:.1f}ms"
+                        if metrics.cancel_to_playback_stop_ms is not None
+                        else "n/a"
+                    )
+                    print(
+                        f"[INTERRUPTION] Interrupted cleanly | "
+                        f"keyword_det={det_ms} | playback_stop={stop_ms}"
+                    )
+                    session.finish_interruption_to_listening()
+                    continue
+
                 if not response:
 
+                    session.set_execution_state(ExecutionState.LISTENING)
                     continue
 
                 # Store the completed interaction once.
@@ -550,6 +635,14 @@ def main():
                             f"{speak_error}"
                         )
 
+            finally:
+                stop_monitor.set()
+                monitor_thread.join(timeout=0.5)
+                echo_monitor.clear()
+                audio_coordinator.clear_stale_audio()
+                if session.is_active:
+                    session.finish_interruption_to_listening()
+
     except KeyboardInterrupt:
 
         print("\n[SYSTEM] FRIDAY stopped.")
@@ -562,7 +655,7 @@ def main():
 
         wake_engine.stop()
 
-        speech_engine.stop()
+        audio_coordinator.stop()
 
         print("[SYSTEM] Session resources released.")
 
